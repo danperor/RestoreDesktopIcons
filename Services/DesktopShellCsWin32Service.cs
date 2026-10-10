@@ -123,25 +123,44 @@ internal static class DesktopShellCsWin32Service
 
     /// <summary>
     /// 检测桌面是否勾选了“自动排列图标”
+    /// 优先通过 IFolderView2 探测，若不支持（如 Win11 桌面视图）则通过注册表 Bags 兜底检测
     /// </summary>
     public static bool IsAutoArrangeEnabled()
     {
-        if (!TryGetDesktopFolderView(out _, out var fv2, out _))
-            return false;
-
-        if (fv2 != null)
+        if (TryGetDesktopFolderView(out _, out var fv2, out _) && fv2 != null)
         {
-            fv2.GetCurrentFolderFlags(out uint flags);
-            return (flags & FWF_AUTOARRANGE) != 0;
+            try
+            {
+                fv2.GetCurrentFolderFlags(out uint flags);
+                return (flags & FWF_AUTOARRANGE) != 0;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Debug($"通过 IFolderView2 检查自动排列失败: {ex.Message}");
+            }
+        }
+
+        // 注册表兜底：Windows 11 桌面视图 (CDefView) 未暴露 IFolderView2，通过注册表 Bags 读取权威标志
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Bags\1\Desktop");
+            if (key?.GetValue("FFlags") is int fflags)
+            {
+                return (fflags & (int)FWF_AUTOARRANGE) != 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Debug($"通过注册表检查自动排列失败: {ex.Message}");
         }
 
         return false;
     }
 
     /// <summary>
-    /// 一键将副屏上的所有图标直接平移回主屏幕对应网格位置
+    /// 一键将副屏或越界的所有图标动态安全平移回收至主屏幕工作区内（全拓扑自适应）
     /// </summary>
-    public static unsafe int MoveIconsFromSecondaryToPrimary(int offsetY = 1440)
+    public static unsafe int MoveIconsFromSecondaryToPrimary(int offsetY = 0)
     {
         if (!TryGetDesktopFolderView(out var fv, out _, out _) || fv == null)
         {
@@ -149,47 +168,149 @@ internal static class DesktopShellCsWin32Service
             return 0;
         }
 
-        fv.ItemCount(_SVGIO.SVGIO_BACKGROUND, out int count);
-        AppLogger.Info($"MoveIconsFromSecondaryToPrimary: 找到 {count} 个桌面项目，目标平移 offsetY={offsetY}");
+        fv.ItemCount(_SVGIO.SVGIO_ALLVIEW, out int count);
+        if (count == 0)
+        {
+            fv.ItemCount(_SVGIO.SVGIO_BACKGROUND, out count);
+        }
+        AppLogger.Info($"MoveIconsFromSecondaryToPrimary: 找到 {count} 个桌面项目，开始执行副屏图标归巢...");
         if (count == 0) return 0;
 
-        var apidlList = new ITEMIDLIST*[count];
-        var aptList = new Point[count];
-        int valid = 0;
+        var topology = TopologyService.GetCurrentTopology();
+        var primaryMon = topology.Monitors.FirstOrDefault(m => m.IsPrimary) ?? topology.Monitors.FirstOrDefault();
+        if (primaryMon == null) return 0;
 
-        for (int i = 0; i < count; i++)
+        var primaryWa = primaryMon.ClientWorkArea.Width > 0 ? primaryMon.ClientWorkArea : primaryMon.WorkArea;
+
+        // 获取桌面网格间距
+        Point spacingPt = default;
+        fv.GetSpacing(&spacingPt);
+        int stepX = spacingPt.X > 20 ? spacingPt.X : 80;
+        int stepY = spacingPt.Y > 20 ? spacingPt.Y : 80;
+
+        var allAllocatedPidls = new List<IntPtr>();
+        try
         {
-            ITEMIDLIST* pidl = null;
-            fv.Item(i, &pidl);
-            if (pidl == null) continue;
+            var candidateSecondaryItems = new List<(IntPtr Pidl, Point Pt)>();
+            var occupied = new HashSet<(int X, int Y)>();
 
-            Point pt = default;
-            fv.GetItemPosition(pidl, &pt);
+            for (int i = 0; i < count; i++)
+            {
+                ITEMIDLIST* pidl = null;
+                fv.Item(i, &pidl);
+                if (pidl == null) continue;
 
-            int targetY = pt.Y < offsetY ? pt.Y + offsetY : pt.Y;
-            int targetX = pt.X;
+                allAllocatedPidls.Add((IntPtr)pidl);
 
-            AppLogger.Info($"  Icon[{i}]: 原始 (X={pt.X}, Y={pt.Y}) -> 目标 (X={targetX}, Y={targetY})");
+                Point pt = default;
+                fv.GetItemPosition(pidl, &pt);
 
-            apidlList[valid] = pidl;
-            aptList[valid] = new Point(targetX, targetY);
-            valid++;
+                bool isOnPrimary = pt.X >= primaryWa.Left && pt.X < primaryWa.Right - 10 &&
+                                   pt.Y >= primaryWa.Top && pt.Y < primaryWa.Bottom - 10;
+
+                if (isOnPrimary)
+                {
+                    occupied.Add((pt.X, pt.Y));
+                }
+                else
+                {
+                    candidateSecondaryItems.Add(((IntPtr)pidl, pt));
+                }
+            }
+
+            if (candidateSecondaryItems.Count == 0)
+            {
+                AppLogger.Info("MoveIconsFromSecondaryToPrimary: 所有图标均已落于主屏幕内，无需归巢移动。");
+                return 0;
+            }
+
+            var apidlList = new List<IntPtr>();
+            var aptList = new List<Point>();
+
+            int minX = primaryWa.Left + 16;
+            int maxX = Math.Max(minX, primaryWa.Right - 80 - 16);
+            int minY = primaryWa.Top + 16;
+            int maxY = Math.Max(minY, primaryWa.Bottom - 80 - 16);
+
+            foreach (var (pidl, pt) in candidateSecondaryItems)
+            {
+                // 安全限制在主屏幕范围内
+                int targetX = Math.Clamp(pt.X, minX, maxX);
+                int targetY = Math.Clamp(pt.Y, minY, maxY);
+
+                // 网格对齐
+                int relX = targetX - primaryWa.Left;
+                int relY = targetY - primaryWa.Top;
+                int col = Math.Max(0, (int)Math.Round((double)relX / stepX));
+                int row = Math.Max(0, (int)Math.Round((double)relY / stepY));
+                targetX = Math.Clamp(primaryWa.Left + col * stepX, minX, maxX);
+                targetY = Math.Clamp(primaryWa.Top + row * stepY, minY, maxY);
+
+                // 碰撞规避避让
+                int guard = 0;
+                while (occupied.Contains((targetX, targetY)) && guard++ < 200)
+                {
+                    if (targetY + stepY <= maxY)
+                    {
+                        targetY += stepY;
+                    }
+                    else
+                    {
+                        if (targetX + stepX <= maxX)
+                        {
+                            targetX += stepX;
+                            targetY = minY;
+                        }
+                        else
+                        {
+                            AppLogger.Warn($"[fix-to-primary] 主屏幕可用网格已摆满，图标在边缘轻微重叠避让摆放 (X={targetX}, Y={targetY})");
+                            targetY = Math.Clamp(targetY + 16, minY, maxY);
+                            break;
+                        }
+                    }
+                }
+
+                if (guard >= 200)
+                {
+                    AppLogger.Warn($"[fix-to-primary] 碰撞避让探测达到 200 次上限，图标摆放至最近坐标 (X={targetX}, Y={targetY})");
+                }
+
+                occupied.Add((targetX, targetY));
+                apidlList.Add(pidl);
+                aptList.Add(new Point(targetX, targetY));
+                AppLogger.Info($"  Icon: 原始 (X={pt.X}, Y={pt.Y}) -> 主屏安全归巢 (X={targetX}, Y={targetY})");
+            }
+
+            int valid = apidlList.Count;
+            if (valid > 0)
+            {
+                var rawPidls = new ITEMIDLIST*[valid];
+                for (int i = 0; i < valid; i++)
+                {
+                    rawPidls[i] = (ITEMIDLIST*)apidlList[i];
+                }
+                var rawPts = aptList.ToArray();
+
+                fixed (ITEMIDLIST** pApidl = rawPidls)
+                fixed (Point* pApt = rawPts)
+                {
+                    fv.SelectAndPositionItems((uint)valid, pApidl, pApt, 0);
+                }
+
+                PInvoke.SHChangeNotify(SHCNE_ID.SHCNE_ASSOCCHANGED, SHCNF_FLAGS.SHCNF_FLUSHNOWAIT, null, null);
+            }
+
+            AppLogger.Info($"MoveIconsFromSecondaryToPrimary: 完成 SelectAndPositionItems 批处理，共归巢移动 {valid} 个图标");
+            return valid;
         }
-
-        fixed (ITEMIDLIST** pApidl = apidlList)
-        fixed (Point* pApt = aptList)
+        finally
         {
-            fv.SelectAndPositionItems((uint)valid, pApidl, pApt, 0);
+            // 统一切实释放所有遍历分配的 PIDL，100% 杜绝内存泄漏
+            foreach (var p in allAllocatedPidls)
+            {
+                PInvoke.CoTaskMemFree((void*)p);
+            }
         }
-
-        for (int i = 0; i < valid; i++)
-        {
-            PInvoke.CoTaskMemFree(apidlList[i]);
-        }
-
-        PInvoke.SHChangeNotify(SHCNE_ID.SHCNE_ASSOCCHANGED, SHCNF_FLAGS.SHCNF_FLUSHNOWAIT, null, null);
-        AppLogger.Info($"MoveIconsFromSecondaryToPrimary: 完成 SelectAndPositionItems 批处理，共移动 {valid} 个图标");
-        return valid;
     }
 
     /// <summary>
@@ -214,7 +335,8 @@ internal static class DesktopShellCsWin32Service
             spacingX = spacingPt.X;
             spacingY = spacingPt.Y;
 
-            folderView.ItemCount(_SVGIO.SVGIO_BACKGROUND, out int count);
+            folderView.ItemCount(_SVGIO.SVGIO_ALLVIEW, out int count);
+            if (count == 0) folderView.ItemCount(_SVGIO.SVGIO_BACKGROUND, out count);
 
             for (int i = 0; i < count; i++)
             {
@@ -302,13 +424,9 @@ internal static class DesktopShellCsWin32Service
             return (0, 0, "无法连接到 Windows 桌面 Shell 视图。");
 
         // 1. 检查自动排列状态
-        if (fv2 != null)
+        if (IsAutoArrangeEnabled())
         {
-            fv2.GetCurrentFolderFlags(out uint flags);
-            if ((flags & FWF_AUTOARRANGE) != 0)
-            {
-                return (0, 0, "桌面已开启【自动排列图标】！请先右键桌面 -> 查看 -> 取消勾选【自动排列图标】再执行恢复。");
-            }
+            return (0, 0, "桌面已开启【自动排列图标】！请先右键桌面 -> 查看 -> 取消勾选【自动排列图标】再执行恢复。");
         }
 
         // 同步桌面图标视图模式（大图标/中等图标/小图标）
@@ -329,7 +447,8 @@ internal static class DesktopShellCsWin32Service
         }
 
         // 2. 遍历当前桌面所有实时图标并建立四级指纹映射
-        folderView.ItemCount(_SVGIO.SVGIO_BACKGROUND, out int currentCount);
+        folderView.ItemCount(_SVGIO.SVGIO_ALLVIEW, out int currentCount);
+        if (currentCount == 0) folderView.ItemCount(_SVGIO.SVGIO_BACKGROUND, out currentCount);
         var liveItems = new List<(IntPtr Pidl, string Display, string Parsing, string? PidlBase64, string? Target)>();
 
         for (int i = 0; i < currentCount; i++)
@@ -444,7 +563,14 @@ internal static class DesktopShellCsWin32Service
                         if (nextX == clampedX && nextY == clampedY)
                         {
                             clampedX += stepX;
-                            clampedY = 16;
+                            // 查找 clampedX 所在显示器的工作区顶部，避免写死 16 导致多屏跨屏跳跃
+                            var curMon = currentTopology.Monitors.FirstOrDefault(m =>
+                            {
+                                var wa = m.ClientWorkArea.Width > 0 ? m.ClientWorkArea : m.WorkArea;
+                                return clampedX >= wa.Left && clampedX < wa.Right;
+                            }) ?? (currentTopology.Monitors.FirstOrDefault(m => m.IsPrimary) ?? currentTopology.Monitors[0]);
+                            var curWa = curMon.ClientWorkArea.Width > 0 ? curMon.ClientWorkArea : curMon.WorkArea;
+                            clampedY = curWa.Top + 16;
                         }
                         else
                         {

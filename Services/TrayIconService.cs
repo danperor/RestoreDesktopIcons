@@ -245,7 +245,7 @@ public static class TrayIconService
         EmergencyRecoveryService.RestoreDesktopIconsIfHidden("托盘菜单退出");
         EmergencyRecoveryService.MarkCleanExit();
 
-        if (_mainWindow is Views.MainWindow mw)
+        if (_mainWindow is Views.MainWindow mw && !mw.IsExplicitExit)
         {
             mw.RequestExplicitExit();
         }

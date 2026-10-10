@@ -113,7 +113,9 @@ public class MainViewModel : ViewModelBase
             {
                 _useRealDesktopCapture = value;
                 OnPropertyChanged();
-                LayoutStorageService.SaveSettings(new AppSettingsModel { UseRealDesktopCapture = value });
+                var settings = LayoutStorageService.LoadSettings();
+                settings.UseRealDesktopCapture = value;
+                LayoutStorageService.SaveSettings(settings);
             }
         }
     }
