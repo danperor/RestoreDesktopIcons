@@ -15,6 +15,8 @@ public partial class MainWindow : Window
         InitializeComponent();
     }
 
+    public bool IsExplicitExit => _isExplicitExit;
+
     public void RequestExplicitExit()
     {
         _isExplicitExit = true;
@@ -23,6 +25,9 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        base.OnClosing(e);
+        if (e.Cancel) return;
+
         if (!_isExplicitExit && System.Windows.Application.Current?.Dispatcher.HasShutdownStarted != true)
         {
             var settings = LayoutStorageService.LoadSettings();
@@ -33,9 +38,13 @@ public partial class MainWindow : Window
                 AppLogger.Info("[MainWindow] 主窗口已最小化到系统托盘");
                 return;
             }
+            else
+            {
+                _isExplicitExit = true;
+                TrayIconService.ExitApplication();
+                return;
+            }
         }
-
-        base.OnClosing(e);
     }
 
     protected override void OnClosed(EventArgs e)

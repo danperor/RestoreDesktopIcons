@@ -515,7 +515,8 @@ public static class ScreenCaptureService
             if (File.Exists(transcoded))
             {
                 using var fs = new FileStream(transcoded, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return Image.FromStream(fs);
+                using var rawImg = Image.FromStream(fs);
+                return new Bitmap(rawImg);
             }
 
             using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
@@ -523,7 +524,8 @@ public static class ScreenCaptureService
             if (!string.IsNullOrEmpty(regWp) && File.Exists(regWp))
             {
                 using var fs = new FileStream(regWp, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return Image.FromStream(fs);
+                using var rawImg = Image.FromStream(fs);
+                return new Bitmap(rawImg);
             }
         }
         catch (Exception ex)

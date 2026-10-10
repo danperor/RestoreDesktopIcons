@@ -53,7 +53,10 @@ internal static class DesktopIconVisibilityService
             _ = CachedVisibility;
             _ = FindDefView();
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLogger.Debug($"PreWarm 预热 DefView 异常: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -275,12 +278,15 @@ internal static class DesktopIconVisibilityService
     {
         try
         {
-            var hWinSta = PInvoke.OpenWindowStation("WinSta0", false, 0x10000000);
+            using var hWinSta = PInvoke.OpenWindowStation("WinSta0", false, 0x10000000);
             if (!hWinSta.IsInvalid) PInvoke.SetProcessWindowStation(hWinSta);
 
-            var hDesk = PInvoke.OpenDesktop("Default", 0, false, 0x10000000);
+            using var hDesk = PInvoke.OpenDesktop("Default", 0, false, 0x10000000);
             if (!hDesk.IsInvalid) PInvoke.SetThreadDesktop(hDesk);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLogger.Debug($"EnsureDesktopAccess 异常: {ex.Message}");
+        }
     }
 }

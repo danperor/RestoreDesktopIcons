@@ -51,7 +51,10 @@ public partial class App : System.Windows.Application
                     var stdErr = new StreamWriter(Console.OpenStandardError(), System.Text.Encoding.UTF8) { AutoFlush = true };
                     Console.SetError(stdErr);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    AppLogger.Debug($"控制台重定向异常: {ex.Message}");
+                }
 
                 // 启用控制台日志输出，终端可实时查看完整进度
                 AppLogger.ConsoleOutputEnabled = true;
@@ -77,7 +80,7 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
             if (cmd is "fix-to-primary" or "recover")
             {
                 AppLogger.Info("CLI: 开始执行 fix-to-primary 修复桌面图标位置...");
-                int moved = DesktopShellCsWin32Service.MoveIconsFromSecondaryToPrimary(1440);
+                int moved = DesktopShellCsWin32Service.MoveIconsFromSecondaryToPrimary();
                 string msg = $"[Success] 成功将 {moved} 个图标平移回主屏幕！";
                 AppLogger.Info(msg);
                 Shutdown(moved > 0 ? 0 : 1);
@@ -225,8 +228,11 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
                     // 恢复目标布局前再次确保桌面图标已显示
                     DesktopIconVisibilityService.ShowDesktopIcons();
 
-                    // 重新取第 1 个需要恢复的目标快照（如果是刚插入了 autoBackup，则恢复目标为原 list[0] 即 list[1]）
-                    var snapshot = list.Count > 1 ? list[1] : list[0];
+                    // 重新取需要恢复的目标快照（按创建时间倒序优先选择用户最新保存的非自动备份快照）
+                    var nonBackupSnapshots = list.Where(s => !s.Name.StartsWith("[自动现场备份]")).ToList();
+                    var snapshot = nonBackupSnapshots.Count > 0
+                        ? nonBackupSnapshots.OrderByDescending(s => s.CreatedAt).First()
+                        : (list.Count > 1 ? list.OrderByDescending(s => s.CreatedAt).First() : list[0]);
                     var topo = TopologyService.GetCurrentTopology();
                     var (restored, clamped, msg) = DesktopShellCsWin32Service.RestoreDesktopIcons(snapshot, topo);
                     AppLogger.Info($"[Result] {msg}");
@@ -275,9 +281,34 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         _singleInstanceMutex = new Mutex(true, "Local\\RestoreDesktopIcons_SingleInstance_Mutex", out bool isNewInstance);
         if (!isNewInstance)
         {
-            AppLogger.Warn("检测到 RestoreDesktopIcons 已有实例正在运行，禁止多开。");
+            AppLogger.Warn("检测到 RestoreDesktopIcons 已有实例正在运行，唤醒已有窗口。");
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting("Local\\RestoreDesktopIcons_ShowWindow_Event", out var showEvent))
+                {
+                    showEvent.Set();
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Debug($"唤醒已有实例通知失败: {ex.Message}");
+            }
             Shutdown(0);
             return;
+        }
+
+        // 创建跨进程唤醒事件监听
+        try
+        {
+            var showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\RestoreDesktopIcons_ShowWindow_Event");
+            ThreadPool.RegisterWaitForSingleObject(showWindowEvent, (_, _) =>
+            {
+                TrayIconService.ShowMainWindow();
+            }, null, -1, false);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"注册跨进程唤醒事件失败: {ex.Message}");
         }
 
         // 常驻托盘应用：必须设置为 OnExplicitShutdown，避免主窗口隐藏或最小化时 WPF 自动退出
