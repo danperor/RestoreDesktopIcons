@@ -207,6 +207,9 @@
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                    <Button Content="✨ 信用备忘" Style="{StaticResource ToolButtonStyle}"
+                            Click="BtnOpenCreditGuard_Click"
+                            ToolTip="配置信用卡及银行小额贷款守护备忘" Margin="0,0,4,0"/>
                     <Button Content="📋 日志" Style="{StaticResource ToolButtonStyle}" 
                             Command="{Binding ViewLogFileCommand}" 
                             ToolTip="查看程序运行日志 (app.log)" Margin="0,0,4,0"/>

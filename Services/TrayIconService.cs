@@ -20,6 +20,7 @@ public static class TrayIconService
     private static ToolStripMenuItem? _triggerMenu;
     private static ToolStripMenuItem? _delayMenu;
     private static ToolStripMenuItem? _autoStartupItem;
+    private static ToolStripMenuItem? _wakeSnoozedItem;
     private static System.Windows.Window? _mainWindow;
 
     public static void Initialize(System.Windows.Window mainWindow)
@@ -37,6 +38,20 @@ public static class TrayIconService
             Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold)
         };
         _contextMenu.Items.Add(showMainItem);
+
+        // 1.1 信用守护备忘（独立插件式入口）
+        _contextMenu.Items.Add(new ToolStripMenuItem("✨ 信用满分守护...", null, (_, _) =>
+        {
+            RepaymentReminderService.OpenConfigWindow();
+        }));
+        _wakeSnoozedItem = new ToolStripMenuItem("☕ 唤起延后中的备忘", null, (_, _) =>
+        {
+            RepaymentReminderService.WakeSnoozedItems();
+        })
+        {
+            Visible = false
+        };
+        _contextMenu.Items.Add(_wakeSnoozedItem);
 
         _contextMenu.Items.Add(new ToolStripSeparator());
 
@@ -153,6 +168,7 @@ public static class TrayIconService
         _notifyIcon.DoubleClick += (_, _) => ShowMainWindow();
 
         AutoHideCoordinator.StateChanged += UpdateMenuStates;
+        RepaymentReminderService.StateChanged += UpdateMenuStates;
         UpdateMenuStates();
 
         AppLogger.Info("[Tray] 系统托盘图标服务初始化完成");
@@ -191,6 +207,13 @@ public static class TrayIconService
 
         if (_autoStartupItem != null)
             _autoStartupItem.Checked = AutoStartupHelper.IsAutoStartupEnabled();
+
+        if (_wakeSnoozedItem != null)
+        {
+            int snoozedCount = RepaymentReminderService.GetSnoozedCount();
+            _wakeSnoozedItem.Visible = snoozedCount > 0;
+            _wakeSnoozedItem.Text = $"☕ 唤起延后中的备忘 ({snoozedCount})";
+        }
 
         if (_notifyIcon != null)
         {
@@ -240,6 +263,7 @@ public static class TrayIconService
         }
 
         DesktopInteractionHook.Stop();
+        RepaymentReminderService.Shutdown();
 
         // 显式确保退出前将隐藏的桌面图标强制还原
         EmergencyRecoveryService.RestoreDesktopIconsIfHidden("托盘菜单退出");

@@ -317,6 +317,7 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         // 初始化全局设置、自动隐藏调度器与系统托盘服务
         var settings = LayoutStorageService.LoadSettings();
         AutoHideCoordinator.Initialize(settings);
+        RepaymentReminderService.Initialize();
 
         // 挂载全局异常与内核级 Watchdog 守护子进程
         EmergencyRecoveryService.Initialize();
@@ -334,6 +335,7 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         };
         Exit += (s, args) =>
         {
+            RepaymentReminderService.Shutdown();
             EmergencyRecoveryService.RestoreDesktopIconsIfHidden("WPF Application Exit 退出");
             EmergencyRecoveryService.MarkCleanExit();
         };
