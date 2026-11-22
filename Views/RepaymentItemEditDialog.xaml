@@ -1,0 +1,177 @@
+<Window x:Class="RestoreDesktopIcons.Views.RepaymentItemEditDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="配置信用卡片"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        SizeToContent="Height"
+        Width="440"
+        FontFamily="Microsoft YaHei UI"
+        TextOptions.TextFormattingMode="Display">
+
+    <Window.Resources>
+        <DropShadowEffect x:Key="DialogShadow" BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.18" Color="#000000"/>
+
+        <Style x:Key="DialogCloseBtn" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Width" Value="28"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6">
+                            <Path x:Name="path"
+                                  Data="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"
+                                  Fill="#94A3B8" Stretch="Uniform" Width="11" Height="11"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#FEE2E2"/>
+                                <Setter TargetName="path" Property="Fill" Value="#EF4444"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="CancelBtn" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="Foreground" Value="#475569"/>
+            <Setter Property="BorderBrush" Value="#CBD5E1"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="MinWidth" Value="78"/>
+            <Setter Property="Padding" Value="14,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#F8FAFC"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PrimaryBtn" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="#2563EB"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="MinWidth" Value="86"/>
+            <Setter Property="Padding" Value="16,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#1D4ED8"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border Margin="16"
+            Background="#FFFFFF"
+            BorderBrush="#E2E8F0"
+            BorderThickness="1"
+            CornerRadius="12"
+            Effect="{StaticResource DialogShadow}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- 标题栏 -->
+            <Border Grid.Row="0" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" CornerRadius="12,12,0,0"
+                    Padding="18,12" Cursor="SizeAll" MouseLeftButtonDown="Header_MouseLeftButtonDown">
+                <DockPanel>
+                    <TextBlock x:Name="TxtDialogTitle" Text="添加信用守护项目" FontSize="14" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                    <Button DockPanel.Dock="Right" Style="{StaticResource DialogCloseBtn}" Click="BtnCancel_Click" HorizontalAlignment="Right"/>
+                </DockPanel>
+            </Border>
+
+            <!-- 表单区 -->
+            <StackPanel Grid.Row="1" Margin="20,16" >
+                <!-- 类型 -->
+                <TextBlock Text="账户类型" FontSize="12" FontWeight="SemiBold" Foreground="#334155" Margin="0,0,0,6"/>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                    <RadioButton x:Name="RbCreditCard" Content="💳 信用卡" IsChecked="True" Margin="0,0,22,0" FontSize="12.5" Foreground="#0F172A" VerticalContentAlignment="Center"/>
+                    <RadioButton x:Name="RbBankLoan" Content="🏦 银行小额贷款" FontSize="12.5" Foreground="#0F172A" VerticalContentAlignment="Center"/>
+                </StackPanel>
+
+                <!-- 名称 -->
+                <TextBlock Text="卡片 / 贷款名称" FontSize="12" FontWeight="SemiBold" Foreground="#334155" Margin="0,0,0,6"/>
+                <TextBox x:Name="TxtName" Height="34" Padding="10,6" FontSize="12.5" VerticalContentAlignment="Center"
+                         BorderBrush="#CBD5E1" BorderThickness="1" Margin="0,0,0,14"/>
+
+                <!-- 日期与时间 -->
+                <Grid Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="14"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="每月日期 (1~31日)" FontSize="12" FontWeight="SemiBold" Foreground="#334155" Margin="0,0,0,6"/>
+                        <ComboBox x:Name="CmbDay" Height="34" FontSize="12.5" VerticalContentAlignment="Center"/>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="打招呼起始时间" FontSize="12" FontWeight="SemiBold" Foreground="#334155" Margin="0,0,0,6"/>
+                        <StackPanel Orientation="Horizontal">
+                            <ComboBox x:Name="CmbHour" Width="66" Height="34" FontSize="12.5" VerticalContentAlignment="Center"/>
+                            <TextBlock Text=":" FontSize="14" FontWeight="Bold" Foreground="#64748B" VerticalAlignment="Center" Margin="6,0"/>
+                            <ComboBox x:Name="CmbMinute" Width="66" Height="34" FontSize="12.5" VerticalContentAlignment="Center"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+
+                <TextBlock Text="提示：选择 29~31 日时，遇到 2 月或小月会自动对齐当月最后一天。"
+                           FontSize="11.5" Foreground="#64748B" Margin="0,-6,0,14"/>
+
+                <!-- 备注 -->
+                <TextBlock Text="温馨备注（可选）" FontSize="12" FontWeight="SemiBold" Foreground="#334155" Margin="0,0,0,6"/>
+                <TextBox x:Name="TxtNote" Height="34" Padding="10,6" FontSize="12.5" VerticalContentAlignment="Center"
+                         BorderBrush="#CBD5E1" BorderThickness="1" Margin="0,0,0,12"/>
+
+                <CheckBox x:Name="ChkEnabled" Content="启用该项目的桌面守护提醒" IsChecked="True" FontSize="12.5" Foreground="#334155"/>
+            </StackPanel>
+
+            <!-- 底部按钮 -->
+            <Border Grid.Row="2" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" CornerRadius="0,0,12,12" Padding="20,12">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Content="取消" Style="{StaticResource CancelBtn}" Click="BtnCancel_Click" Margin="0,0,10,0"/>
+                    <Button Content="保存" Style="{StaticResource PrimaryBtn}" Click="BtnSave_Click" IsDefault="True"/>
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

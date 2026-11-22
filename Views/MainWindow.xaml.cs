@@ -54,6 +54,11 @@ public partial class MainWindow : Window
         base.OnClosed(e);
     }
 
+    private void BtnOpenCreditGuard_Click(object sender, RoutedEventArgs e)
+    {
+        RepaymentReminderService.OpenConfigWindow();
+    }
+
     private void DataGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (DataContext is MainViewModel vm && vm.CanRestoreOrDelete)
