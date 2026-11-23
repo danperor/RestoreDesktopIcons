@@ -1,0 +1,952 @@
+<Window x:Class="RestoreDesktopIcons.Views.SmartLockConfigWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="🔒 智能离席锁屏守护 · 主人人脸认主与隐私防护配置"
+        Icon="/app.png"
+        Height="780" Width="940"
+        MinWidth="840" MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        Background="#F0F2F5"
+        FontFamily="Microsoft YaHei UI"
+        TextOptions.TextFormattingMode="Display">
+
+    <Window.Resources>
+        <Style x:Key="ModernBtnBase" TargetType="{x:Type Button}">
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="12,5"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.75"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PrimaryButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernBtnBase}">
+            <Setter Property="Background" Value="#2563EB"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+        </Style>
+
+        <Style x:Key="SuccessButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernBtnBase}">
+            <Setter Property="Background" Value="#16A34A"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+        </Style>
+
+        <Style x:Key="SecondaryButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernBtnBase}">
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#D1D5DB"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="#374151"/>
+        </Style>
+
+        <Style x:Key="DangerSubtleButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernBtnBase}">
+            <Setter Property="Background" Value="#FEF2F2"/>
+            <Setter Property="BorderBrush" Value="#FECACA"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="#B91C1C"/>
+        </Style>
+
+        <Style x:Key="PresetChipButtonStyle" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="#F8FAFC"/>
+            <Setter Property="Foreground" Value="#475569"/>
+            <Setter Property="BorderBrush" Value="#CBD5E1"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="8,3.5"/>
+            <Setter Property="Margin" Value="0,0,5,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="5"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.86"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.70"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="TabPillButtonStyle" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#64748B"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="9,3.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.9"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><!-- 0: 顶部总开关与快捷测试栏 -->
+            <RowDefinition Height="Auto"/><!-- 1: 基础巡检参数与实时守护时间轴卡片 -->
+            <RowDefinition Height="Auto"/><!-- 2: 本地 ONNX 主人 1:1 认主与进阶防护卡片 -->
+            <RowDefinition Height="*"/>   <!-- 3: 底部双栏（左侧预览/证据回看台 + 右侧巡检记录/入侵留证双标签） -->
+            <RowDefinition Height="Auto"/><!-- 4: 底部说明 -->
+        </Grid.RowDefinitions>
+
+        <!-- ====== 0. 顶部总开关与实时状态栏 ====== -->
+        <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,9" Margin="0,0,0,8">
+            <DockPanel LastChildFill="False">
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                    <CheckBox x:Name="ChkEnableSmartLock"
+                              Content="🔒 启用智能离席自动锁屏"
+                              FontSize="13.5"
+                              FontWeight="Bold"
+                              Foreground="#0F172A"
+                              VerticalAlignment="Center"
+                              Click="ChkEnableSmartLock_Click"/>
+
+                    <Border x:Name="StatusBadgeBorder"
+                            Background="#F1F5F9"
+                            CornerRadius="12"
+                            Padding="10,3.5"
+                            Margin="12,0,0,0"
+                            VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="#94A3B8" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="TxtLiveStatus"
+                                       Text="已停用"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="#475569"
+                                       VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                    <Button x:Name="BtnTestCamera"
+                            Content="📸 立即测试识别"
+                            Style="{StaticResource PrimaryButtonStyle}"
+                            Click="BtnTestCamera_Click"
+                            Margin="0,0,8,0"
+                            ToolTip="立即唤醒摄像头抓拍 1 帧并测试人脸检测（若已录入主人将同时测试 1:1 认主相似度与 5 点定位）"/>
+                    <Button Content="🔐 立即测试锁屏"
+                            Style="{StaticResource SecondaryButtonStyle}"
+                            Click="BtnTestLock_Click"
+                            ToolTip="立即调用系统 LockWorkStation 测试锁屏功能"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- ====== 1. 基础巡检参数设置卡片 + 实时守护时间轴 ====== -->
+        <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,9" Margin="0,0,0,8">
+            <StackPanel>
+                <!-- 第零行：极简一键场景策略预设胶囊（办公均衡 / 高敏隐私 / 观影低打扰 / 自定义） -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="152"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               Text="🎯 场景策略预设："
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               Foreground="#1E293B"
+                               VerticalAlignment="Center"/>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnSceneOffice"
+                                Content="🏢 办公均衡"
+                                Tag="OfficeBalanced"
+                                Style="{StaticResource PresetChipButtonStyle}"
+                                Click="BtnScenePreset_Click"
+                                ToolTip="办公均衡（推荐默认）：警戒 20s · 默认首检 60s · 默认复检 60s → 平滑退避≤240s"/>
+                        <Button x:Name="BtnSceneStrict"
+                                Content="🔒 高敏隐私"
+                                Tag="HighSecurity"
+                                Style="{StaticResource PresetChipButtonStyle}"
+                                Click="BtnScenePreset_Click"
+                                ToolTip="高敏隐私（涉密/高频离开）：警戒 10s · 默认首检 30s · 默认复检 30s → 平滑退避≤120s"/>
+                        <Button x:Name="BtnSceneMedia"
+                                Content="🎬 观影低打扰"
+                                Tag="MediaRelaxed"
+                                Style="{StaticResource PresetChipButtonStyle}"
+                                Click="BtnScenePreset_Click"
+                                ToolTip="观影低打扰（阅读/视频）：警戒 30s · 默认首检 180s · 默认复检 120s → 平滑退避≤360s"/>
+
+                        <Button x:Name="BtnSceneCustom"
+                                Content="⚙️ 自定义"
+                                Tag="Custom"
+                                Style="{StaticResource PresetChipButtonStyle}"
+                                Margin="0"
+                                Click="BtnSceneCustom_Click"
+                                ToolTip="点击切换回已保存的自定义策略，或进入自定义编辑模式自由调整下方时间参数"/>
+                    </StackPanel>
+
+                    <TextBlock x:Name="TxtScenePresetHint"
+                               Grid.Column="2"
+                               Text="✓ 办公均衡生效 · 警戒 20s · 首检 60s · 复检 60s→≤240s"
+                               FontSize="11.5"
+                               Foreground="#15803D"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center"
+                               Margin="10,0,0,0"
+                               TextTrimming="CharacterEllipsis"/>
+                </Grid>
+
+                <Border Height="1" Background="#F1F5F9" Margin="0,0,0,8"/>
+
+                <!-- 第一行：摄像头设备选择 + 离席锁屏缓冲倒计时 -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="152"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="16"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="178"/>
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0" Text="📷 检测摄像头设备：" FontSize="12.5" FontWeight="SemiBold" Foreground="#1E293B" VerticalAlignment="Center"/>
+                    <ComboBox x:Name="CmbCameras"
+                              Grid.Column="1"
+                              Height="28"
+                              FontSize="12.5"
+                              VerticalContentAlignment="Center"
+                              DisplayMemberPath="Name"
+                              SelectedValuePath="DeviceId"
+                              SelectionChanged="CmbCameras_SelectionChanged"
+                              Margin="0,0,6,0"/>
+                    <Button Grid.Column="2"
+                            Content="🔄 刷新"
+                            Style="{StaticResource SecondaryButtonStyle}"
+                            Padding="9,4"
+                            Click="BtnRefreshCameras_Click"
+                            ToolTip="重新扫描系统摄像头设备"/>
+
+                    <TextBlock Grid.Column="4"
+                               Text="⏳ 离席缓冲："
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               Foreground="#1E293B"
+                               VerticalAlignment="Center"
+                               Margin="0,0,6,0"
+                               ToolTip="检测到屏幕前无人后锁屏前的防误触倒计时缓冲（开启毛玻璃罩时倒计时内每秒自动核验；非主人直接瞬锁）"/>
+                    <ComboBox x:Name="CmbCountdown"
+                              Grid.Column="5"
+                              Height="28"
+                              FontSize="12"
+                              VerticalContentAlignment="Center"
+                              SelectionChanged="CmbCountdown_SelectionChanged"
+                              ToolTip="检测到屏幕前无人后的锁屏前倒计时缓冲秒数">
+                        <ComboBoxItem Content="0 秒 (无人立即锁屏)" Tag="0"/>
+                        <ComboBoxItem Content="3 秒倒计时缓冲" Tag="3"/>
+                        <ComboBoxItem Content="5 秒倒计时缓冲 (推荐)" Tag="5"/>
+                        <ComboBoxItem Content="10 秒倒计时缓冲" Tag="10"/>
+                        <ComboBoxItem Content="15 秒倒计时缓冲" Tag="15"/>
+                    </ComboBox>
+                </Grid>
+
+                <Border Height="1" Background="#F1F5F9" Margin="0,0,0,8"/>
+
+                <!-- 第二行：默认空闲巡检时长 + 预计下次巡检倒计时 -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="152"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                        <TextBlock Text="⏱ 默认空闲巡检时长：" FontSize="12.5" FontWeight="SemiBold" Foreground="#1E293B"/>
+                        <TextBlock Text="无操作首次巡检（不退避）" FontSize="10.5" Foreground="#94A3B8" Margin="0,1,0,0"/>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnPreset30" Content="30秒" Tag="30" Style="{StaticResource PresetChipButtonStyle}" Click="BtnIdlePreset_Click"/>
+                        <Button x:Name="BtnPreset60" Content="1分钟" Tag="60" Style="{StaticResource PresetChipButtonStyle}" Click="BtnIdlePreset_Click"/>
+                        <Button x:Name="BtnPreset120" Content="2分钟" Tag="120" Style="{StaticResource PresetChipButtonStyle}" Click="BtnIdlePreset_Click"/>
+                        <Button x:Name="BtnPreset180" Content="3分钟" Tag="180" Style="{StaticResource PresetChipButtonStyle}" Click="BtnIdlePreset_Click"/>
+                        <Button x:Name="BtnPreset300" Content="5分钟" Tag="300" Style="{StaticResource PresetChipButtonStyle}" Click="BtnIdlePreset_Click"/>
+                        <Button x:Name="BtnPreset600" Content="10分钟" Tag="600" Style="{StaticResource PresetChipButtonStyle}" Click="BtnIdlePreset_Click"/>
+
+                        <Border Width="1" Background="#E2E8F0" Margin="4,2,8,2"/>
+
+                        <TextBlock Text="自定义:" FontSize="12" Foreground="#475569" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                        <TextBox x:Name="TxtCustomIdleSeconds"
+                                 Width="50"
+                                 Height="26"
+                                 FontSize="12.5"
+                                 VerticalContentAlignment="Center"
+                                 HorizontalContentAlignment="Center"
+                                 BorderBrush="#CBD5E1"
+                                 KeyDown="TxtCustomIdleSeconds_KeyDown"
+                                 Margin="0,0,4,0"/>
+                        <TextBlock Text="秒" FontSize="12" Foreground="#475569" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <Button Content="应用"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Padding="8,3.5"
+                                Click="BtnApplyCustomIdle_Click"/>
+                    </StackPanel>
+
+                    <!-- 预计下次巡检倒计时胶囊（实时显示剩余秒数与预计时刻，方便调试观测） -->
+                    <Border x:Name="NextCheckBadge"
+                            Grid.Column="2"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Background="#F8FAFC"
+                            BorderBrush="#E2E8F0"
+                            BorderThickness="1"
+                            CornerRadius="6"
+                            Padding="8,4"
+                            Margin="10,0,0,0"
+                            ToolTip="实时显示下一次定时摄像头巡检的预计倒计时与触发时刻（键鼠操作或核验状态变化时自动更新）">
+                        <TextBlock x:Name="TxtNextCheckCountdown"
+                                   Text="⏸ 下次巡检: 未启用"
+                                   FontSize="11.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="#64748B"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </Border>
+                </Grid>
+
+                <Border Height="1" Background="#F1F5F9" Margin="0,0,0,8"/>
+
+                <!-- 第三行：默认在岗复检间隔 + 最大退避上限（均支持下拉预设 + 自由自定义秒数） -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="16"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                        <TextBlock Text="👁 默认在岗复检：" FontSize="12.5" FontWeight="SemiBold" Foreground="#1E293B"/>
+                        <TextBlock Text="未退避基础间隔" FontSize="10.5" Foreground="#94A3B8" Margin="0,1,0,0"/>
+                    </StackPanel>
+
+                    <Grid Grid.Column="1" VerticalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <ComboBox x:Name="CmbRecheckInterval"
+                                  Grid.Column="0"
+                                  Height="27"
+                                  FontSize="12"
+                                  VerticalContentAlignment="Center"
+                                  SelectionChanged="CmbRecheckInterval_SelectionChanged"
+                                  Margin="0,0,5,0">
+                            <ComboBoxItem Content="15 秒" Tag="15"/>
+                            <ComboBoxItem Content="30 秒" Tag="30"/>
+                            <ComboBoxItem Content="60 秒 (推荐)" Tag="60"/>
+                            <ComboBoxItem Content="120 秒 (2分)" Tag="120"/>
+                            <ComboBoxItem Content="300 秒 (5分)" Tag="300"/>
+                            <ComboBoxItem Content="自定义秒数" Tag="custom"/>
+                        </ComboBox>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBox x:Name="TxtCustomRecheckSeconds"
+                                     Width="46"
+                                     Height="27"
+                                     FontSize="12"
+                                     VerticalContentAlignment="Center"
+                                     HorizontalContentAlignment="Center"
+                                     BorderBrush="#CBD5E1"
+                                     KeyDown="TxtCustomRecheckSeconds_KeyDown"
+                                     ToolTip="自定义默认在岗复检间隔（10 ~ 3600 秒，按回车或点 ✓ 生效）"/>
+                            <TextBlock Text="秒" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" Margin="3,0,4,0"/>
+                            <Button x:Name="BtnApplyRecheck"
+                                    Content="✓"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Padding="7,3"
+                                    FontSize="11.5"
+                                    Click="BtnApplyCustomRecheck_Click"
+                                    ToolTip="应用自定义默认在岗复检间隔"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <StackPanel Grid.Column="3" VerticalAlignment="Center" Margin="0,0,8,0">
+                        <TextBlock Text="📈 最大退避上限：" FontSize="12.5" FontWeight="SemiBold" Foreground="#1E293B"/>
+                        <TextBlock Text="平滑 ×1.5 · 0=关闭" FontSize="10.5" Foreground="#94A3B8" Margin="0,1,0,0"/>
+                    </StackPanel>
+
+                    <Grid Grid.Column="4" VerticalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <ComboBox x:Name="CmbMaxBackoff"
+                                  Grid.Column="0"
+                                  Height="27"
+                                  FontSize="12"
+                                  VerticalContentAlignment="Center"
+                                  SelectionChanged="CmbMaxBackoff_SelectionChanged"
+                                  Margin="0,0,5,0"
+                                  ToolTip="认主模式连续 2 次独处确认后按 ×1.5 平滑步进退避的最大上限（设 0 关闭退避；绝不反向缩短默认复检）">
+                            <ComboBoxItem Content="关闭退避 (0秒)" Tag="0"/>
+                            <ComboBoxItem Content="120 秒 (2分)" Tag="120"/>
+                            <ComboBoxItem Content="180 秒 (3分)" Tag="180"/>
+                            <ComboBoxItem Content="240 秒 (4分·推荐)" Tag="240"/>
+                            <ComboBoxItem Content="360 秒 (6分)" Tag="360"/>
+                            <ComboBoxItem Content="600 秒 (10分)" Tag="600"/>
+                            <ComboBoxItem Content="自定义秒数" Tag="custom"/>
+                        </ComboBox>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBox x:Name="TxtCustomMaxBackoffSeconds"
+                                     Width="46"
+                                     Height="27"
+                                     FontSize="12"
+                                     VerticalContentAlignment="Center"
+                                     HorizontalContentAlignment="Center"
+                                     BorderBrush="#CBD5E1"
+                                     KeyDown="TxtCustomMaxBackoffSeconds_KeyDown"
+                                     ToolTip="自定义最大退避上限（0=关闭退避，或 15 ~ 3600 秒，按回车或点 ✓ 生效）"/>
+                            <TextBlock Text="秒" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" Margin="3,0,4,0"/>
+                            <Button x:Name="BtnApplyMaxBackoff"
+                                    Content="✓"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Padding="7,3"
+                                    FontSize="11.5"
+                                    Click="BtnApplyCustomMaxBackoff_Click"
+                                    ToolTip="应用自定义最大退避上限"/>
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <!-- 复检退避运行态 & 缓冲核验精简副行（横跨全宽避免裁切） -->
+                <DockPanel LastChildFill="True" Margin="0,5,0,0">
+                    <TextBlock x:Name="TxtCountdownPollHint"
+                               DockPanel.Dock="Right"
+                               Text="🪟 毛玻璃倒计时每秒自动核验"
+                               FontSize="10.5"
+                               Foreground="#64748B"
+                               Margin="12,0,0,0"
+                               VerticalAlignment="Center"/>
+                    <TextBlock x:Name="TxtRecheckBackoffStatus"
+                               Text="当前复检: 默认 60s（未退避，连续 2 次独处后平滑步进至≤240s）"
+                               FontSize="10.5"
+                               Foreground="#64748B"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                </DockPanel>
+
+                <!-- 第四行：实时守护时间轴联动提示 -->
+                <Border x:Name="TimelineBarBorder"
+                        Background="#F8FAFC"
+                        BorderBrush="#E2E8F0"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10,5"
+                        Margin="0,7,0,0">
+                    <TextBlock x:Name="TxtGuardTimeline"
+                               Text="📍 守护时间轴：0s 活跃 ──▶ 60s 定时巡检 (每 60s 复检) ──▶ 5s 无人缓冲"
+                               FontSize="11.5"
+                               Foreground="#475569"
+                               TextWrapping="Wrap"/>
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- ====== 2. 本地 ONNX 主人 1:1 认主与进阶隐私防护卡片 ====== -->
+        <Border Grid.Row="2" Background="#FFFFFF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="8" Padding="14,9" Margin="0,0,0,8">
+            <StackPanel>
+                <!-- 第一行：总开关 + 可点击的主人样本管理胶囊 + 录入操作 -->
+                <DockPanel LastChildFill="False" Margin="0,0,0,8">
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                        <CheckBox x:Name="ChkOwnerVerify"
+                                  Content="🛡️ 启用本地 ONNX 主人人脸 1:1 认主（防他人操作/偷看）"
+                                  FontSize="12.5"
+                                  FontWeight="Bold"
+                                  Foreground="#1E3A8A"
+                                  VerticalAlignment="Center"
+                                  Click="ChkOwnerVerify_Click"/>
+
+                        <Border x:Name="OwnerProfileBadge"
+                                Background="#FEF3C7"
+                                CornerRadius="10"
+                                Padding="8,3"
+                                Margin="10,0,0,0"
+                                VerticalAlignment="Center"
+                                MouseLeftButtonUp="OwnerProfileBadge_Click"
+                                ToolTip="点击打开主人样本管理，可查看各样本录入时间或逐条删除坏样本">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse x:Name="OwnerProfileDot" Width="6" Height="6" Fill="#D97706" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="TxtOwnerProfileStatus"
+                                           Text="未录入主人样本"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="#B45309"
+                                           VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                        <Button x:Name="BtnEnrollSingle"
+                                Content="➕ 录入 1 张"
+                                Style="{StaticResource SuccessButtonStyle}"
+                                Padding="10,3.5"
+                                FontSize="12"
+                                Margin="0,0,6,0"
+                                Click="BtnEnrollSingle_Click"
+                                ToolTip="采集当前坐姿下的 1 张主人人脸特征（仅加密保存 512 维向量，绝不保存原图），建议在不同角度/戴摘眼镜下多录入 3~5 张"/>
+                        <Button x:Name="BtnEnrollBurst"
+                                Content="⚡ 连拍 3 张录入"
+                                Style="{StaticResource PrimaryButtonStyle}"
+                                Padding="10,3.5"
+                                FontSize="12"
+                                Margin="0,0,6,0"
+                                Click="BtnEnrollBurst_Click"
+                                ToolTip="连续自动采集 3 张主人特征样本（间隔约 0.7 秒，可轻微转动头部覆盖常见坐姿）"/>
+                        <Button x:Name="BtnClearOwnerSamples"
+                                Content="🗑 清空"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Padding="9,3.5"
+                                FontSize="12"
+                                Click="BtnClearOwnerSamples_Click"
+                                ToolTip="清空全部已录入的主人人脸特征样本"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <Border Height="1" Background="#EFF6FF" Margin="0,0,0,8"/>
+
+                <!-- 第二行：动键鼠即时验主（下拉 + 自定义秒数） + 识别严格度 + 无脸策略 -->
+                <Grid x:Name="OwnerPolicyPanel" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="166"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <CheckBox x:Name="ChkVerifyOnInput"
+                              Grid.Column="0"
+                              Content="🖱 动键鼠警戒："
+                              FontSize="12"
+                              FontWeight="SemiBold"
+                              Foreground="#1E293B"
+                              VerticalAlignment="Center"
+                              Margin="0,0,5,0"
+                              Click="ChkVerifyOnInput_Click"
+                              ToolTip="超过右侧警戒空闲时长后（绝不退避），一旦有人动鼠标/按键盘立即静默核验是否为原主人；若为非主人跳过倒计时直接瞬锁"/>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox x:Name="CmbInputAlertIdle"
+                                  Width="112"
+                                  Height="27"
+                                  FontSize="12"
+                                  VerticalContentAlignment="Center"
+                                  SelectionChanged="CmbInputAlertIdle_SelectionChanged"
+                                  Margin="0,0,4,0"
+                                  ToolTip="触发动键鼠即时验主的警戒空闲时长（绝不随在岗退避延长）">
+                            <ComboBoxItem Content="10 秒警戒" Tag="10"/>
+                            <ComboBoxItem Content="15 秒警戒" Tag="15"/>
+                            <ComboBoxItem Content="20 秒 (推荐)" Tag="20"/>
+                            <ComboBoxItem Content="30 秒警戒" Tag="30"/>
+                            <ComboBoxItem Content="60 秒警戒" Tag="60"/>
+                            <ComboBoxItem Content="自定义秒数" Tag="custom"/>
+                        </ComboBox>
+                        <TextBox x:Name="TxtCustomAlertSeconds"
+                                 Width="42"
+                                 Height="27"
+                                 FontSize="12"
+                                 VerticalContentAlignment="Center"
+                                 HorizontalContentAlignment="Center"
+                                 BorderBrush="#CBD5E1"
+                                 KeyDown="TxtCustomAlertSeconds_KeyDown"
+                                 ToolTip="自定义动键鼠警戒时长（5 ~ 300 秒，按回车或点 ✓ 生效）"/>
+                        <TextBlock Text="秒" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" Margin="3,0,4,0"/>
+                        <Button x:Name="BtnApplyAlert"
+                                Content="✓"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Padding="6,3"
+                                FontSize="11.5"
+                                Click="BtnApplyCustomAlert_Click"
+                                ToolTip="应用自定义警戒时长"/>
+                    </StackPanel>
+
+                    <TextBlock Grid.Column="3"
+                               Text="🎯 认主严格度："
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="#1E293B"
+                               VerticalAlignment="Center"
+                               Margin="0,0,5,0"
+                               ToolTip="实测参考：原主人通常 0.60~0.90，陌生人通常 &lt; 0.20；暗光或戴摘眼镜环境可适当选用宽松或标准档"/>
+
+                    <ComboBox x:Name="CmbOwnerStrictness"
+                              Grid.Column="4"
+                              Height="27"
+                              FontSize="12"
+                              VerticalContentAlignment="Center"
+                              SelectionChanged="CmbOwnerStrictness_SelectionChanged"
+                              ToolTip="实测参考：原主人通常 0.60~0.90，陌生人通常 &lt; 0.20；避免盲目拉高导致暗光误锁自己">
+                        <ComboBoxItem Content="宽松 (0.38 · 暗光防误锁)" Tag="0.38"/>
+                        <ComboBoxItem Content="标准 (0.45 · 推荐均衡)" Tag="0.45"/>
+                        <ComboBoxItem Content="严格 (0.55 · 高安全防仿)" Tag="0.55"/>
+                    </ComboBox>
+
+                    <CheckBox x:Name="ChkStrictNoFaceOnInput"
+                              Grid.Column="6"
+                              Content="未见正脸直接瞬锁"
+                              FontSize="12"
+                              Foreground="#475569"
+                              VerticalAlignment="Center"
+                              HorizontalAlignment="Right"
+                              Click="ChkStrictNoFaceOnInput_Click"
+                              ToolTip="未勾选(默认)：空闲后动键鼠若未拍到正脸，先弹 5 秒核验提示（毛玻璃罩下每秒自动核验）请主人正对镜头；勾选后：只要未认出主人就直接锁屏"/>
+                </Grid>
+
+                <Border Height="1" Background="#EFF6FF" Margin="0,0,0,7"/>
+
+                <!-- 第三行：进阶隐私防护增强（毛玻璃罩 + 入侵留证 + 严格度参考标尺） -->
+                <DockPanel LastChildFill="False">
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                        <CheckBox x:Name="ChkPrivacyCurtain"
+                                  Content="🪟 待核验/倒计时多屏毛玻璃隐私罩"
+                                  FontSize="12"
+                                  FontWeight="SemiBold"
+                                  Foreground="#0F172A"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,18,0"
+                                  Click="ChkPrivacyCurtain_Click"
+                                  ToolTip="动键鼠初检后台静默无感；未认出正脸或离席倒计时时 &lt;15ms 铺满全屏毛玻璃防偷看，且倒计时内每秒自动核验一次，认主瞬间即撤罩恢复"/>
+
+                        <CheckBox x:Name="ChkIntruderCapture"
+                                  Content="📸 非主人入侵自动抓拍留证"
+                                  FontSize="12"
+                                  FontWeight="SemiBold"
+                                  Foreground="#0F172A"
+                                  VerticalAlignment="Center"
+                                  Click="ChkIntruderCapture_Click"
+                                  ToolTip="默认关闭（显式开启生效）。仅在确认为非主人人脸并触发拦截锁屏时后台保存红框证据图（最多保留最近 20 张）；原主人通过或无人锁屏绝不拍照"/>
+                    </StackPanel>
+
+                    <TextBlock DockPanel.Dock="Right"
+                               Text="参考标尺：本人约 0.60~0.90 · 陌生人 &lt;0.20"
+                               FontSize="11"
+                               Foreground="#64748B"
+                               VerticalAlignment="Center"/>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- ====== 3. 底部双栏：左侧预览/证据回看台 + 右侧双标签（巡检记录 / 入侵留证） ====== -->
+        <Grid Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.05*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="1.15*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- 左侧：摄像头测试/录入预览台 & 入侵留证高清回看台 -->
+            <Border Grid.Column="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" LastChildFill="False" Margin="0,0,0,7">
+                        <TextBlock x:Name="TxtPreviewHeader"
+                                   Text="📸 摄像头检测与主人特征录入预览"
+                                   FontSize="12.5"
+                                   FontWeight="Bold"
+                                   Foreground="#0F172A"
+                                   VerticalAlignment="Center"/>
+                        <Button x:Name="BtnClearPreview"
+                                DockPanel.Dock="Right"
+                                Content="清除画面"
+                                Visibility="Collapsed"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Padding="8,2"
+                                FontSize="11"
+                                Click="BtnClearPreview_Click"/>
+                    </DockPanel>
+
+                    <Border Grid.Row="1" Background="#0F172A" CornerRadius="6" ClipToBounds="True">
+                        <Grid>
+                            <Image x:Name="ImgTestPreview" Stretch="Uniform" Visibility="Collapsed"/>
+
+                            <StackPanel x:Name="PreviewPlaceholder"
+                                        VerticalAlignment="Center"
+                                        HorizontalAlignment="Center"
+                                        Margin="18">
+                                <TextBlock Text="📷" FontSize="26" HorizontalAlignment="Center" Margin="0,0,0,6"/>
+                                <TextBlock Text="平时摄像头完全关闭，不亮指示灯"
+                                           FontSize="12.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="#E2E8F0"
+                                           HorizontalAlignment="Center"
+                                           Margin="0,0,0,4"/>
+                                <TextBlock Text="点击【⚡ 连拍 3 张录入】登记主人特征（本地 DPAPI 加密，不存照片）；点击【📸 立即测试识别】可查看绿框主人 / 红框非主人及实时相似度；在右侧点击入侵留证可在此回看大图。"
+                                           FontSize="11.5"
+                                           Foreground="#94A3B8"
+                                           TextAlignment="Center"
+                                           TextWrapping="Wrap"
+                                           MaxWidth="340"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <Border Grid.Row="2" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="10,5.5" Margin="0,7,0,0">
+                        <TextBlock x:Name="TxtTestResult"
+                                   Text="等待操作：建议先录入 3 张主人样本，再点击【立即测试识别】验证相似度得分"
+                                   FontSize="11.5"
+                                   Foreground="#475569"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- 右侧：双标签切换（巡检记录 / 入侵留证） -->
+            <Border Grid.Column="2" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" LastChildFill="False" Margin="0,0,0,7">
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                            <Button x:Name="BtnTabLogs"
+                                    Style="{StaticResource TabPillButtonStyle}"
+                                    Click="BtnTabLogs_Click"
+                                    Margin="0,0,4,0">
+                                <TextBlock Text="📋 巡检记录"/>
+                            </Button>
+
+                            <Button x:Name="BtnTabIntruder"
+                                    Style="{StaticResource TabPillButtonStyle}"
+                                    Click="BtnTabIntruder_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="🚨 入侵留证" VerticalAlignment="Center"/>
+                                    <Border x:Name="IntruderUnreadBadge"
+                                            Background="#EF4444"
+                                            CornerRadius="8"
+                                            Padding="5,0.5"
+                                            Margin="5,0,0,0"
+                                            VerticalAlignment="Center"
+                                            Visibility="Collapsed">
+                                        <TextBlock x:Name="TxtIntruderUnreadCount"
+                                                   Text="0"
+                                                   FontSize="10"
+                                                   FontWeight="Bold"
+                                                   Foreground="#FFFFFF"/>
+                                    </Border>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+
+                        <!-- 日志页操作按钮 -->
+                        <Button x:Name="BtnClearLogs"
+                                DockPanel.Dock="Right"
+                                Content="清空记录"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Padding="8,2"
+                                FontSize="11"
+                                Click="BtnClearLogs_Click"/>
+
+                        <!-- 入侵留证页操作按钮 -->
+                        <StackPanel x:Name="IntruderActionButtons"
+                                    DockPanel.Dock="Right"
+                                    Orientation="Horizontal"
+                                    Visibility="Collapsed">
+                            <Button Content="📂 打开目录"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Padding="8,2"
+                                    FontSize="11"
+                                    Margin="0,0,5,0"
+                                    Click="BtnOpenIntruderDir_Click"
+                                    ToolTip="在资源管理器中打开本地入侵抓拍证据目录"/>
+                            <Button x:Name="BtnClearIntruders"
+                                    Content="🧹 清空留证"
+                                    Style="{StaticResource DangerSubtleButtonStyle}"
+                                    Padding="8,2"
+                                    FontSize="11"
+                                    Click="BtnClearIntruders_Click"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <Border Grid.Row="1" BorderBrush="#F1F5F9" BorderThickness="1" CornerRadius="6">
+                        <Grid>
+                            <!-- Tab 1: 巡检日志列表 -->
+                            <Grid x:Name="LogsTabPanel">
+                                <ListBox x:Name="LogsListBox"
+                                         BorderThickness="0"
+                                         Background="Transparent"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemContainerStyle>
+                                        <Style TargetType="ListBoxItem">
+                                            <Setter Property="Padding" Value="8,5.5"/>
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                        </Style>
+                                    </ListBox.ItemContainerStyle>
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border BorderBrush="#F1F5F9" BorderThickness="0,0,0,1" Padding="0,0,0,5">
+                                                <StackPanel>
+                                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2.5">
+                                                        <TextBlock Text="{Binding TimeText}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                        <Border Background="{Binding CategoryBg}" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding Category}" FontSize="10.5" FontWeight="SemiBold" Foreground="{Binding CategoryFg}"/>
+                                                        </Border>
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding Detail}" FontSize="11.5" Foreground="#334155" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <TextBlock x:Name="EmptyLogHint"
+                                           Text="暂无巡检记录。开启守护、录入主人样本或点击测试后将在此显示实时流水。"
+                                           FontSize="11.5"
+                                           Foreground="#94A3B8"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           TextWrapping="Wrap"
+                                           Margin="20"/>
+                            </Grid>
+
+                            <!-- Tab 2: 陌生人入侵抓拍留证列表 -->
+                            <Grid x:Name="IntruderTabPanel" Visibility="Collapsed">
+                                <ListBox x:Name="IntruderListBox"
+                                         BorderThickness="0"
+                                         Background="Transparent"
+                                         SelectionChanged="IntruderListBox_SelectionChanged"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemContainerStyle>
+                                        <Style TargetType="ListBoxItem">
+                                            <Setter Property="Padding" Value="8,6"/>
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                            <Setter Property="Cursor" Value="Hand"/>
+                                            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                        </Style>
+                                    </ListBox.ItemContainerStyle>
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border BorderBrush="#F1F5F9" BorderThickness="0,0,0,1" Padding="0,0,0,5">
+                                                <DockPanel LastChildFill="True">
+                                                    <Button DockPanel.Dock="Right"
+                                                            Content="🗑"
+                                                            Style="{StaticResource DangerSubtleButtonStyle}"
+                                                            Padding="6,2"
+                                                            FontSize="11"
+                                                            Tag="{Binding Id}"
+                                                            Click="BtnDeleteIntruderItem_Click"
+                                                            VerticalAlignment="Center"
+                                                            Margin="6,0,0,0"
+                                                            ToolTip="删除此条抓拍证据及磁盘图片"/>
+
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                            <Ellipse Width="6"
+                                                                     Height="6"
+                                                                     Fill="#EF4444"
+                                                                     Margin="0,0,5,0"
+                                                                     VerticalAlignment="Center"
+                                                                     Visibility="{Binding UnreadDotVisibility}"/>
+                                                            <TextBlock Text="{Binding TimeText}" FontSize="11" Foreground="#64748B" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                            <Border Background="#FEE2E2" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
+                                                                <TextBlock Text="非主人拦截" FontSize="10.5" FontWeight="SemiBold" Foreground="#B91C1C"/>
+                                                            </Border>
+                                                            <TextBlock Text="{Binding TriggerScene}" FontSize="11" Foreground="#334155" VerticalAlignment="Center" Margin="6,0,0,0" TextTrimming="CharacterEllipsis"/>
+                                                        </StackPanel>
+                                                        <TextBlock Text="{Binding ScoreSummary}" FontSize="11" Foreground="#64748B"/>
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <TextBlock x:Name="EmptyIntruderHint"
+                                           Text="暂无入侵抓拍留证。勾选上方【📸 非主人入侵自动抓拍留证】后，仅在拦截非主人锁屏时才会自动保存红框证据图，点击条目即可在左侧回看大图。"
+                                           FontSize="11.5"
+                                           Foreground="#94A3B8"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           TextAlignment="Center"
+                                           TextWrapping="Wrap"
+                                           Margin="22"/>
+                            </Grid>
+                        </Grid>
+                    </Border>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- ====== 4. 底部工作原理说明 ====== -->
+        <TextBlock Grid.Row="4"
+                   Margin="2,7,2,0"
+                   FontSize="11"
+                   Foreground="#64748B"
+                   Text="双触发认主机制：① 满警戒时长(默认20s，永不退避；刚认主享同等信任期)后动键鼠必先静默认主，非主人直接瞬锁 → ② 在岗连续2次独处认主后复检阶梯退避至≤240s（多脸/动键鼠/异常立即归零），毛玻璃倒计时内每秒自动核验，认主即刻撤罩。"/>
+    </Grid>
+</Window>

@@ -73,6 +73,99 @@ public class MainViewModel : ViewModelBase
             {
                 AutoHideCoordinator.IsEnabled = value;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(AutoHideSummary));
+            }
+        }
+    }
+
+    public string AutoHideSummary
+    {
+        get
+        {
+            string delayText = AutoHideCoordinator.DelaySeconds >= 60
+                ? $"{AutoHideCoordinator.DelaySeconds / 60}分钟"
+                : $"{AutoHideCoordinator.DelaySeconds}秒";
+            string trigger = AutoHideCoordinator.TriggerMode switch
+            {
+                DesktopTriggerMode.LeftDoubleClick => "左双击恢复",
+                DesktopTriggerMode.LeftSingleClick => "左单击恢复",
+                _ => "任意点击恢复"
+            };
+            return AutoHideCoordinator.IsEnabled
+                ? $"运行中 · {delayText} · {trigger}"
+                : "空闲时自动隐藏桌面图标";
+        }
+    }
+
+    public bool IsSmartLockEnabled
+    {
+        get => SmartLockService.IsEnabled;
+        set
+        {
+            if (SmartLockService.IsEnabled != value)
+            {
+                SmartLockService.IsEnabled = value;
+                bool rejected = SmartLockService.IsEnabled != value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(SmartLockSummary));
+
+                // 若停用操作被认主待验期防绕过策略拦截，需在下一帧再次通知 WPF TwoWay CheckBox 回弹至真实勾选状态
+                if (rejected)
+                {
+                    System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+                    {
+                        OnPropertyChanged(nameof(IsSmartLockEnabled));
+                        OnPropertyChanged(nameof(SmartLockSummary));
+                    });
+                }
+            }
+        }
+    }
+
+    public string SmartLockSummary
+    {
+        get
+        {
+            if (!SmartLockService.IsEnabled)
+                return "未开启 · 点击配置与测试";
+
+            int sec = SmartLockService.IdleThresholdSeconds;
+            string idleText = sec >= 60 && sec % 60 == 0 ? $"{sec / 60}分钟" : $"{sec}秒";
+            if (SmartLockService.IsOwnerVerificationActive)
+            {
+                string backoffSuffix = SmartLockService.IsRecheckBackoffActive
+                    ? $" · 复检退避{SmartLockService.CurrentEffectiveRecheckIntervalSeconds}s"
+                    : string.Empty;
+                return SmartLockService.VerifyOnInputAfterIdle
+                    ? $"认主守护 · 警戒{SmartLockService.InputAlertIdleSeconds}s / 默认首检{idleText}{backoffSuffix}"
+                    : $"认主守护 · 默认首检 {idleText}{backoffSuffix}";
+            }
+            return $"守护中 · 默认首检 {idleText}";
+        }
+    }
+
+    public string CreditGuardSummary
+    {
+        get
+        {
+            var items = RepaymentReminderService.GetItems();
+            int activeCount = items.Count(i => i.IsEnabled);
+            return activeCount > 0
+                ? $"静默守护 · {activeCount} 项备忘"
+                : "点击管理信用卡与贷款备忘";
+        }
+    }
+
+    public bool IsAutoStartupEnabled
+    {
+        get => AutoStartupHelper.IsAutoStartupEnabled();
+        set
+        {
+            if (AutoStartupHelper.IsAutoStartupEnabled() != value)
+            {
+                AutoStartupHelper.SetAutoStartup(value);
+                OnPropertyChanged();
+                TrayIconService.UpdateMenuStates();
             }
         }
     }
@@ -129,6 +222,7 @@ public class MainViewModel : ViewModelBase
     public ICommand OpenScreenshotFolderCommand { get; }
     public ICommand ViewLogFileCommand { get; }
     public ICommand RefreshStatusCommand { get; }
+    public ICommand ToggleDesktopIconsCommand { get; }
 
     public MainViewModel()
     {
@@ -141,6 +235,10 @@ public class MainViewModel : ViewModelBase
         OpenScreenshotFolderCommand = new RelayCommand(OpenScreenshotFolder);
         ViewLogFileCommand = new RelayCommand(ViewLogFile);
         RefreshStatusCommand = new RelayCommand(RefreshStatus, () => !IsBusy);
+        ToggleDesktopIconsCommand = new RelayCommand(() =>
+        {
+            DesktopIconVisibilityService.ToggleDesktopIcons();
+        });
 
         // 加载用户设置偏好
         var userSettings = LayoutStorageService.LoadSettings();
@@ -166,6 +264,27 @@ public class MainViewModel : ViewModelBase
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
             {
                 OnPropertyChanged(nameof(IsAutoHideEnabled));
+                OnPropertyChanged(nameof(AutoHideSummary));
+            });
+        };
+
+        // 订阅智能离席锁屏状态变更以实时刷新 UI
+        SmartLockService.StateChanged += () =>
+        {
+            System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+            {
+                OnPropertyChanged(nameof(IsSmartLockEnabled));
+                OnPropertyChanged(nameof(SmartLockSummary));
+            });
+        };
+
+        // 订阅信用守护备忘变更以实时刷新左侧栏摘要与开机自启状态
+        RepaymentReminderService.StateChanged += () =>
+        {
+            System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+            {
+                OnPropertyChanged(nameof(CreditGuardSummary));
+                OnPropertyChanged(nameof(IsAutoStartupEnabled));
             });
         };
 
@@ -185,6 +304,16 @@ public class MainViewModel : ViewModelBase
         };
         _statusTimer.Tick += (_, _) => RefreshStatus();
         _statusTimer.Start();
+    }
+
+    public void SyncExternalStates()
+    {
+        OnPropertyChanged(nameof(IsAutoStartupEnabled));
+        OnPropertyChanged(nameof(IsAutoHideEnabled));
+        OnPropertyChanged(nameof(AutoHideSummary));
+        OnPropertyChanged(nameof(IsSmartLockEnabled));
+        OnPropertyChanged(nameof(SmartLockSummary));
+        OnPropertyChanged(nameof(CreditGuardSummary));
     }
 
     public void RefreshStatus()
