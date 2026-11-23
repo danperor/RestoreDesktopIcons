@@ -71,3 +71,7 @@ IsWindow
 SetConsoleCtrlHandler
 PHANDLER_ROUTINE
 EnumChildWindows
+LockWorkStation
+SetWindowPos
+GetWindowLong
+SetWindowLong

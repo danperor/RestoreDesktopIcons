@@ -51,37 +51,44 @@ public static class LayoutStorageService
     }
 
     private static readonly string SettingsFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json");
+    private static readonly object SettingsLock = new();
 
     public static AppSettingsModel LoadSettings()
     {
-        if (!File.Exists(SettingsFilePath))
-            return new AppSettingsModel();
+        lock (SettingsLock)
+        {
+            if (!File.Exists(SettingsFilePath))
+                return new AppSettingsModel();
 
-        try
-        {
-            string json = File.ReadAllText(SettingsFilePath);
-            return JsonSerializer.Deserialize<AppSettingsModel>(json, JsonOptions) ?? new AppSettingsModel();
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn($"读取用户配置失败，使用默认配置 (路径: {SettingsFilePath})", ex);
-            return new AppSettingsModel();
+            try
+            {
+                string json = File.ReadAllText(SettingsFilePath);
+                return JsonSerializer.Deserialize<AppSettingsModel>(json, JsonOptions) ?? new AppSettingsModel();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn($"读取用户配置失败，使用默认配置 (路径: {SettingsFilePath})", ex);
+                return new AppSettingsModel();
+            }
         }
     }
 
     public static void SaveSettings(AppSettingsModel settings)
     {
-        try
+        lock (SettingsLock)
         {
-            string tempFile = SettingsFilePath + ".tmp";
-            string json = JsonSerializer.Serialize(settings, JsonOptions);
-            File.WriteAllText(tempFile, json);
-            File.Move(tempFile, SettingsFilePath, overwrite: true);
-            AppLogger.Info($"成功保存用户配置至磁盘: UseRealDesktopCapture={settings.UseRealDesktopCapture}");
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Error($"保存用户配置失败 (路径: {SettingsFilePath})", ex);
+            try
+            {
+                string tempFile = SettingsFilePath + ".tmp";
+                string json = JsonSerializer.Serialize(settings, JsonOptions);
+                File.WriteAllText(tempFile, json);
+                File.Move(tempFile, SettingsFilePath, overwrite: true);
+                AppLogger.Info($"成功保存用户配置至磁盘: UseRealDesktopCapture={settings.UseRealDesktopCapture}, SmartLockEnabled={settings.SmartLockEnabled}");
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error($"保存用户配置失败 (路径: {SettingsFilePath})", ex);
+            }
         }
     }
 }

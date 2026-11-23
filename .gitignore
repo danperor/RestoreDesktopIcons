@@ -18,6 +18,9 @@ app.old.log
 screenshots/
 layouts.json
 settings.json
+smartlock_history.json
+owner_face_profile.dat
+intruder_captures/
 
 ## 历史调试过程测试截图
 defview_*.png

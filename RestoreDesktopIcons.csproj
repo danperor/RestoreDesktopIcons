@@ -2,7 +2,10 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <WindowsSdkPackageVersion>10.0.19041.57</WindowsSdkPackageVersion>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\x64\$(Configuration)\net10.0-windows\</OutputPath>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
@@ -27,13 +30,35 @@
     <None Update="app.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Assets\Models\face_detection_yunet_2023mar.onnx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="Assets\Models\w600k_mbf.onnx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.24.1" />
     <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.335">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
   </ItemGroup>
+
+  <!-- 裁剪 OnnxRuntime 附带的非 win-x64 原生二进制 (android/ios/linux/osx/win-arm64) 与静态 .lib 文件，保持纯 Windows x64 轻量化输出 -->
+  <Target Name="PruneUnusedOnnxRuntimes" AfterTargets="Build">
+    <ItemGroup>
+      <_UnusedRuntimeDirs Include="$(OutputPath)runtimes\android" />
+      <_UnusedRuntimeDirs Include="$(OutputPath)runtimes\ios" />
+      <_UnusedRuntimeDirs Include="$(OutputPath)runtimes\linux-arm64" />
+      <_UnusedRuntimeDirs Include="$(OutputPath)runtimes\linux-x64" />
+      <_UnusedRuntimeDirs Include="$(OutputPath)runtimes\osx-arm64" />
+      <_UnusedRuntimeDirs Include="$(OutputPath)runtimes\win-arm64" />
+      <_UnusedRuntimeFiles Include="$(OutputPath)runtimes\win-x64\native\*.lib" />
+    </ItemGroup>
+    <RemoveDir Directories="@(_UnusedRuntimeDirs)" />
+    <Delete Files="@(_UnusedRuntimeFiles)" />
+  </Target>
 
 </Project>

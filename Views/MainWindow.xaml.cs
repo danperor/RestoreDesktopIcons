@@ -13,6 +13,13 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Activated += (_, _) =>
+        {
+            if (DataContext is MainViewModel vm)
+            {
+                vm.SyncExternalStates();
+            }
+        };
     }
 
     public bool IsExplicitExit => _isExplicitExit;
@@ -30,6 +37,15 @@ public partial class MainWindow : Window
 
         if (!_isExplicitExit && System.Windows.Application.Current?.Dispatcher.HasShutdownStarted != true)
         {
+            if (SmartLockService.IsOwnerVerificationPending)
+            {
+                e.Cancel = true;
+                Hide();
+                SmartLockService.AddHistoryLog("拦截绕过", "#FEE2E2", "#B91C1C", "认主核验/倒计时/警戒待验期间，已阻止通过关闭主窗口直接退出守护程序");
+                SmartLockService.TriggerImmediateVerificationIfAlertArmed();
+                return;
+            }
+
             var settings = LayoutStorageService.LoadSettings();
             if (settings.MinimizeToTray)
             {
@@ -52,6 +68,11 @@ public partial class MainWindow : Window
         EmergencyRecoveryService.RestoreDesktopIconsIfHidden("主窗口销毁退出");
         EmergencyRecoveryService.MarkCleanExit();
         base.OnClosed(e);
+    }
+
+    private void BtnOpenSmartLock_Click(object sender, RoutedEventArgs e)
+    {
+        SmartLockService.OpenConfigWindow();
     }
 
     private void BtnOpenCreditGuard_Click(object sender, RoutedEventArgs e)

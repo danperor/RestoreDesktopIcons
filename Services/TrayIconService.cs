@@ -16,12 +16,15 @@ public static class TrayIconService
     private static NotifyIcon? _notifyIcon;
     private static ContextMenuStrip? _contextMenu;
     private static ToolStripMenuItem? _autoHideItem;
+    private static ToolStripMenuItem? _smartLockConfigItem;
+    private static ToolStripMenuItem? _smartLockItem;
     private static ToolStripMenuItem? _desktopClickItem;
     private static ToolStripMenuItem? _triggerMenu;
     private static ToolStripMenuItem? _delayMenu;
     private static ToolStripMenuItem? _autoStartupItem;
     private static ToolStripMenuItem? _wakeSnoozedItem;
     private static System.Windows.Window? _mainWindow;
+    private static bool _balloonOpensIntruderTab;
 
     public static void Initialize(System.Windows.Window mainWindow)
     {
@@ -39,7 +42,21 @@ public static class TrayIconService
         };
         _contextMenu.Items.Add(showMainItem);
 
-        // 1.1 信用守护备忘（独立插件式入口）
+        // 1.1 智能离席锁屏（独立子界面入口 + 快捷开关）
+        _smartLockConfigItem = new ToolStripMenuItem("🔒 智能离席锁屏配置...", null, (_, _) =>
+        {
+            bool hasUnread = IntruderEvidenceService.GetUnreadCount() > 0;
+            SmartLockService.OpenConfigWindow(openIntruderTab: hasUnread);
+        });
+        _contextMenu.Items.Add(_smartLockConfigItem);
+        _smartLockItem = new ToolStripMenuItem("🛡 启用离席自动锁屏", null, (_, _) =>
+        {
+            SmartLockService.IsEnabled = !SmartLockService.IsEnabled;
+            UpdateMenuStates();
+        });
+        _contextMenu.Items.Add(_smartLockItem);
+
+        // 1.2 信用守护备忘（独立插件式入口）
         _contextMenu.Items.Add(new ToolStripMenuItem("✨ 信用满分守护...", null, (_, _) =>
         {
             RepaymentReminderService.OpenConfigWindow();
@@ -144,6 +161,12 @@ public static class TrayIconService
         // 8. 退出程序
         _contextMenu.Items.Add(new ToolStripMenuItem("❌ 退出守护程序", null, (_, _) =>
         {
+            if (SmartLockService.IsOwnerVerificationPending)
+            {
+                SmartLockService.AddHistoryLog("拦截绕过", "#FEE2E2", "#B91C1C", "认主核验/倒计时/警戒待验期间，已阻止通过托盘菜单直接退出守护程序");
+                SmartLockService.TriggerImmediateVerificationIfAlertArmed();
+                return;
+            }
             ExitApplication();
         }));
 
@@ -166,18 +189,96 @@ public static class TrayIconService
             }
         };
         _notifyIcon.DoubleClick += (_, _) => ShowMainWindow();
+        _notifyIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (_balloonOpensIntruderTab)
+            {
+                _balloonOpensIntruderTab = false;
+                SmartLockService.OpenConfigWindow(openIntruderTab: true);
+            }
+        };
 
         AutoHideCoordinator.StateChanged += UpdateMenuStates;
+        SmartLockService.StateChanged += UpdateMenuStates;
+        SmartLockService.UnreadIntruderDetectedOnUnlock += OnUnreadIntruderDetectedOnUnlock;
+        IntruderEvidenceService.EvidenceChanged += OnIntruderEvidenceChanged;
         RepaymentReminderService.StateChanged += UpdateMenuStates;
         UpdateMenuStates();
 
         AppLogger.Info("[Tray] 系统托盘图标服务初始化完成");
     }
 
+    private static void OnUnreadIntruderDetectedOnUnlock(int unreadCount)
+    {
+        if (unreadCount <= 0 || _notifyIcon == null) return;
+
+        void ShowTip()
+        {
+            try
+            {
+                if (_notifyIcon == null) return;
+                _balloonOpensIntruderTab = true;
+                _notifyIcon.ShowBalloonTip(
+                    8000,
+                    "🛡️ 智能离席守护 · 入侵拦截提醒",
+                    $"您离席期间拦截了 {unreadCount} 次非主人操作，点击查看抓拍留证",
+                    ToolTipIcon.Warning);
+                UpdateMenuStates();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("[Tray] 弹出入侵拦截托盘提醒失败", ex);
+            }
+        }
+
+        if (_mainWindow != null && !_mainWindow.Dispatcher.CheckAccess())
+        {
+            _mainWindow.Dispatcher.InvokeAsync(ShowTip);
+        }
+        else
+        {
+            ShowTip();
+        }
+    }
+
+    private static void OnIntruderEvidenceChanged()
+    {
+        if (_mainWindow != null && !_mainWindow.Dispatcher.CheckAccess())
+        {
+            _mainWindow.Dispatcher.InvokeAsync(UpdateMenuStates);
+        }
+        else
+        {
+            UpdateMenuStates();
+        }
+    }
+
     public static void UpdateMenuStates()
     {
+        if (_mainWindow != null && !_mainWindow.Dispatcher.CheckAccess())
+        {
+            if (!_mainWindow.Dispatcher.HasShutdownStarted && !_mainWindow.Dispatcher.HasShutdownFinished)
+            {
+                _mainWindow.Dispatcher.InvokeAsync(UpdateMenuStates);
+            }
+            return;
+        }
+
+        if (_notifyIcon == null) return;
+
         if (_autoHideItem != null)
             _autoHideItem.Checked = AutoHideCoordinator.IsEnabled;
+
+        if (_smartLockItem != null)
+            _smartLockItem.Checked = SmartLockService.IsEnabled;
+
+        if (_smartLockConfigItem != null)
+        {
+            int unreadIntruder = IntruderEvidenceService.GetUnreadCount();
+            _smartLockConfigItem.Text = unreadIntruder > 0
+                ? $"🔒 智能离席锁屏配置 (🚨 {unreadIntruder} 条新入侵留证)"
+                : "🔒 智能离席锁屏配置...";
+        }
 
         if (_desktopClickItem != null)
             _desktopClickItem.Checked = AutoHideCoordinator.ShowOnDesktopClick;
@@ -228,9 +329,18 @@ public static class TrayIconService
                 _ => "任意点击"
             };
 
-            _notifyIcon.Text = AutoHideCoordinator.IsEnabled
-                ? $"桌面图标守护程序\n自动隐藏: 开启 ({delayText}, {triggerDesc})"
-                : "桌面图标守护程序\n自动隐藏: 已停用";
+            string hideDesc = AutoHideCoordinator.IsEnabled
+                ? $"自动隐藏: 开({delayText},{triggerDesc})"
+                : "自动隐藏: 关";
+
+            string lockDesc = SmartLockService.IsEnabled
+                ? (SmartLockService.IsOwnerVerificationActive
+                    ? $"认主锁屏: 开({SmartLockService.InputAlertIdleSeconds}s/{SmartLockService.IdleThresholdSeconds}s)"
+                    : $"离席锁屏: 开({SmartLockService.IdleThresholdSeconds}s)")
+                : "离席锁屏: 关";
+
+            string tooltip = $"桌面图标守护程序\n{hideDesc}\n{lockDesc}";
+            _notifyIcon.Text = tooltip.Length <= 63 ? tooltip : tooltip[..63];
         }
     }
 
@@ -255,6 +365,12 @@ public static class TrayIconService
     public static void ExitApplication()
     {
         AppLogger.Info("[Tray] 用户通过托盘右键菜单选择退出程序");
+        AutoHideCoordinator.StateChanged -= UpdateMenuStates;
+        SmartLockService.StateChanged -= UpdateMenuStates;
+        SmartLockService.UnreadIntruderDetectedOnUnlock -= OnUnreadIntruderDetectedOnUnlock;
+        IntruderEvidenceService.EvidenceChanged -= OnIntruderEvidenceChanged;
+        RepaymentReminderService.StateChanged -= UpdateMenuStates;
+
         if (_notifyIcon != null)
         {
             _notifyIcon.Visible = false;
@@ -262,7 +378,14 @@ public static class TrayIconService
             _notifyIcon = null;
         }
 
+        if (_contextMenu != null)
+        {
+            _contextMenu.Dispose();
+            _contextMenu = null;
+        }
+
         DesktopInteractionHook.Stop();
+        SmartLockService.Shutdown();
         RepaymentReminderService.Shutdown();
 
         // 显式确保退出前将隐藏的桌面图标强制还原
