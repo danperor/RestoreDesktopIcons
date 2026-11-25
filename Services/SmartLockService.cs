@@ -1928,6 +1928,27 @@ public static class SmartLockService
         }
     }
 
+    private static void HandleScheduledCameraFailureSafety(
+        uint currentIdleSeconds,
+        bool ownerMode,
+        string message)
+    {
+        _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 摄像头未就绪，进入安全核验: {message}";
+        if (_countdownSeconds <= 0)
+        {
+            AddHistoryLog("设备异常锁屏", "#FEE2E2", "#B91C1C", $"空闲 {currentIdleSeconds}s · {message}，零倒计时配置下按安全策略锁屏");
+            LockWorkStationNow($"空闲 {currentIdleSeconds} 秒且摄像头不可用 ({message})");
+            return;
+        }
+
+        AddHistoryLog("设备异常复核", "#FEF3C7", "#B45309", $"空闲 {currentIdleSeconds}s · {message}，启动 {_countdownSeconds}s 安全核验，截止仍不可用将锁屏");
+        StartCountdown(
+            _countdownSeconds,
+            requireOwnerVerification: ownerMode,
+            isWakeInputPrompt: false,
+            initialHint: "摄像头暂时不可用：系统将继续尝试核验，截止时间仍无法确认在岗将自动锁屏");
+    }
+
     /// <summary>
     /// 触发点 B：定时空闲巡检（基础模式检测有人/无人；认主模式核验是否为原主人，发现非主人坐席偷看直接瞬锁）
     /// </summary>
@@ -2017,20 +2038,7 @@ public static class SmartLockService
                     return;
                 }
 
-                _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 摄像头未就绪，进入安全核验: {result.Message}";
-                if (_countdownSeconds <= 0)
-                {
-                    AddHistoryLog("设备异常锁屏", "#FEE2E2", "#B91C1C", $"空闲 {currentIdleAfterCheck}s · {result.Message}，零倒计时配置下按安全策略锁屏");
-                    LockWorkStationNow($"空闲 {currentIdleAfterCheck} 秒且摄像头不可用 ({result.Message})");
-                    return;
-                }
-
-                AddHistoryLog("设备异常复核", "#FEF3C7", "#B45309", $"空闲 {currentIdleAfterCheck}s · {result.Message}，启动 {_countdownSeconds}s 安全核验，截止仍不可用将锁屏");
-                StartCountdown(
-                    _countdownSeconds,
-                    requireOwnerVerification: ownerMode,
-                    isWakeInputPrompt: false,
-                    initialHint: "摄像头暂时不可用：系统将继续尝试核验，截止时间仍无法确认在岗将自动锁屏");
+                HandleScheduledCameraFailureSafety(currentIdleAfterCheck, ownerMode, result.Message);
                 return;
             }
 
@@ -2188,7 +2196,10 @@ public static class SmartLockService
         catch (Exception ex)
         {
             AppLogger.Warn("[SmartLock] 定时摄像头在岗抽检异常", ex);
-            _timing.OnRetryBackoff(PeekEffectiveIdleSeconds());
+            HandleScheduledCameraFailureSafety(
+                PeekEffectiveIdleSeconds(),
+                ownerMode,
+                $"摄像头巡检未预期异常: {ex.Message}");
         }
         finally
         {
