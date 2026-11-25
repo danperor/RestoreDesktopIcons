@@ -110,6 +110,7 @@ public static class FaceOwnerRecognitionService
     private static string _yunetInputName = "input";
     private static string _arcfaceInputName = "input.1";
     private static bool _isShutdown;
+    private static int _warmupQueued;
 
     // 路径探测缓存：避免 250ms UI 定时器高频触发磁盘 File.Exists / FileInfo 同步 IO
     private static readonly object ModelPathCacheLock = new();
@@ -324,6 +325,41 @@ public static class FaceOwnerRecognitionService
             }
         }
         AppLogger.Info("[SmartLock-ONNX] 已清空全部主人人脸样本");
+    }
+
+    /// <summary>
+    /// 在后台线程池异步预热加载 YuNet 与 MobileFaceNet ONNX 模型（消除程序启动后首次摄像头验主的 ~600ms 模型加载抖动）
+    /// </summary>
+    public static void WarmupSessionsInBackground()
+    {
+        if (_isShutdown || (_yunetSession != null && _arcfaceSession != null))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _warmupQueued, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (!_isShutdown)
+                {
+                    EnsureSessionsLoaded();
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Debug($"[SmartLock-ONNX] 后台预热 ONNX 会话异常: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _warmupQueued, 0);
+            }
+        });
     }
 
     /// <summary>

@@ -115,6 +115,7 @@ internal sealed class SmartLockRuntimeHooks
     public Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
     public Func<uint> TickCount { get; init; } = () => (uint)Environment.TickCount;
     public TryGetLastInputTickDelegate TryGetLastInputTick { get; init; } = IdleDetectionService.TryGetLastInputTick;
+    public Func<bool?> QueryIsSessionLocked { get; init; } = IdleDetectionService.TryQueryIsSessionLocked;
     public Func<bool> IsOwnerModelAvailable { get; init; } = () => FaceOwnerRecognitionService.IsModelAvailable;
     public Func<int> GetEnrolledSampleCount { get; init; } = () => FaceOwnerRecognitionService.EnrolledSampleCount;
     public DetectPresenceDelegate DetectPresenceAsync { get; init; } = CameraFaceDetectionService.DetectPresenceAsync;
@@ -195,6 +196,20 @@ public static class SmartLockService
     /// </summary>
     private const double AmbiguousOwnerPoseMinSimilarity = 0.20;
 
+    /// <summary>
+    /// 判定为高置信“非主人入侵”并触发红标【陌生人拦截】与入侵抓拍留证的最高相似度上限（0.32）：
+    /// MobileFaceNet 特征空间中真陌生人相似度通常在 -0.05~0.25；而 [0.32, 阈值)（如阈值 0.55 时的 0.35~0.54）
+    /// 绝大多数为原主人看副屏、大角度侧脸或低头未在缓冲期内转正。
+    /// 对该区间仍严格执行系统锁屏（0 放行风险），但归类为【姿态未确认】且不写入入侵留证相册，避免本人侧脸污染留证与解锁误报警吓。
+    /// </summary>
+    private const double ConfirmedStrangerMaxSimilarity = 0.32;
+
+    private static double GetConfirmedStrangerMaxSimilarity() =>
+        Math.Min(ConfirmedStrangerMaxSimilarity, _ownerSimilarityThreshold - 0.05);
+
+    private static bool IsConfirmedStrangerSimilarity(double similarity) =>
+        similarity < GetConfirmedStrangerMaxSimilarity();
+
     private enum CameraCheckKind
     {
         None,
@@ -208,6 +223,8 @@ public static class SmartLockService
 
     private static bool _isSessionLocked;
     private static bool _isSuspended;
+    private static DateTime _lastLockInitiatedUtc = DateTime.MinValue;
+    private static DateTime _lastSessionLockPollUtc = DateTime.MinValue;
     private static bool _isCheckingCamera;
     private static CameraCheckKind _currentCheckKind = CameraCheckKind.None;
 
@@ -601,6 +618,10 @@ public static class SmartLockService
                 CancelPendingCameraCheck();
                 CancelCountdown("切换认主模式", logCancel: false);
                 ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
+                if (value && _isEnabled && IsOwnerVerificationActive && _hooks.PersistSettingsAndHistoryToDisk)
+                {
+                    FaceOwnerRecognitionService.WarmupSessionsInBackground();
+                }
                 SaveSettings();
                 UpdateLiveStatusText(0);
                 AddHistoryLog(
@@ -801,7 +822,7 @@ public static class SmartLockService
         // 统一在 UI 线程回调内复核条件后原子消费输入时间戳并立刻拉起 RunWakeInputOwnerVerificationAsync。
         _hooks.DispatchToUi(() =>
         {
-            if (_isShuttingDown || _isCheckingCamera || _isCountingDown || !IsAlertArmedPendingVerification)
+            if (_isShuttingDown || _isCheckingCamera || _isCountingDown || SyncRealSessionLockState(forceQuery: true) || !IsAlertArmedPendingVerification)
             {
                 return;
             }
@@ -995,8 +1016,10 @@ public static class SmartLockService
 
         _hooks = hooks;
         _isShuttingDown = false;
-        _isSessionLocked = false;
+        _isSessionLocked = _hooks.QueryIsSessionLocked() == true;
         _isSuspended = false;
+        _lastLockInitiatedUtc = DateTime.MinValue;
+        _lastSessionLockPollUtc = _hooks.UtcNow();
         _isCheckingCamera = false;
         _currentCheckKind = CameraCheckKind.None;
         _isCountingDown = false;
@@ -1052,6 +1075,10 @@ public static class SmartLockService
         {
             _timing.ClearOwnerTrustAndBackoff();
         }
+        else if (_isEnabled && _hooks.PersistSettingsAndHistoryToDisk)
+        {
+            FaceOwnerRecognitionService.WarmupSessionsInBackground();
+        }
         UpdateLiveStatusText(PeekEffectiveIdleSeconds());
         StateChanged?.Invoke();
     }
@@ -1102,6 +1129,11 @@ public static class SmartLockService
         _strictNoFaceOnInput = settings.SmartLockStrictNoFaceOnInput;
         _privacyCurtainEnabled = settings.SmartLockPrivacyCurtainEnabled;
         _intruderCaptureEnabled = settings.SmartLockIntruderCaptureEnabled;
+
+        // 启动时立即探测当前 Windows 交互会话是否已处于锁屏态（修复静默/计划任务在锁屏期间拉起进程时 _isSessionLocked 恒为 false 导致后台循环巡检的问题）
+        _isSessionLocked = _hooks.QueryIsSessionLocked() == true;
+        _lastLockInitiatedUtc = DateTime.MinValue;
+        _lastSessionLockPollUtc = _hooks.UtcNow();
 
         var initCfg = BuildTimingConfigFromSettings(settings);
         _timing.ResetAll(initCfg, _hooks.TickCount(), TryPeekSystemInputTick());
@@ -1214,6 +1246,15 @@ public static class SmartLockService
             _hooks.DismissCurtainWithFade();
             _timing.OnRetryBackoff(0);
         }
+        else
+        {
+            // LockWorkStation 异步发起系统锁屏：立即进入锁屏保护态暂停后续定时器巡检与锁屏界面键鼠抢镜头，
+            // 防止系统原本已锁屏时 Windows 不再补发 SessionLock 导致每轮空闲到期无限循环开摄像头调锁屏；
+            // 毛玻璃罩保持 HoldUntilSystemLocked，待收到真实 SessionLock 或 1.8s 保底超时后再关闭，杜绝桌面闪现。
+            _isSessionLocked = true;
+            _lastLockInitiatedUtc = _hooks.UtcNow();
+            _lastSessionLockPollUtc = _hooks.UtcNow();
+        }
         UpdateLiveStatusText(0);
         StateChanged?.Invoke();
         return locked;
@@ -1236,6 +1277,20 @@ public static class SmartLockService
     {
         _operationGeneration++;
         _timing.ResetBaseline(_hooks.TickCount(), TryPeekSystemInputTick(), clearOwnerVerifyTrust);
+    }
+
+    /// <summary>
+    /// 键鼠唤醒或倒计时干预期间确认为原主人：仅在独处 (FaceCount &lt;= 1) 时授予摄像头认主信任时间戳；
+    /// 若同框存在多张近距人脸，放行当前本人操作但清空摄像头信任期，与定时巡检的多脸安全规则严格对齐。
+    /// </summary>
+    private static void AcceptOwnerVerifiedInput(FaceDetectionResult result)
+    {
+        bool soloOwner = result.FaceCount <= 1;
+        if (soloOwner)
+        {
+            _timing.RecordOwnerVerifiedNow(_hooks.UtcNow());
+        }
+        ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: !soloOwner);
     }
 
     private static uint PeekEffectiveIdleMilliseconds() =>
@@ -1298,6 +1353,7 @@ public static class SmartLockService
         if (reason == SessionSwitchReason.SessionLock)
         {
             _isSessionLocked = true;
+            _lastSessionLockPollUtc = _hooks.UtcNow();
             StopUnlockNotifyTimer();
             CancelPendingCameraCheck();
             _hooks.ForceCloseCurtainImmediate();
@@ -1310,6 +1366,8 @@ public static class SmartLockService
         {
             _isSessionLocked = false;
             _isSuspended = false;
+            _lastLockInitiatedUtc = DateTime.MinValue;
+            _lastSessionLockPollUtc = _hooks.UtcNow();
             CancelPendingCameraCheck();
             _hooks.ForceCloseCurtainImmediate();
             ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
@@ -1326,6 +1384,50 @@ public static class SmartLockService
                 ScheduleUnreadIntruderNotifyAfterUnlock();
             }
         }
+    }
+
+    /// <summary>
+    /// 实时同步真实系统会话锁屏状态（兜底补偿 SystemEvents.SessionSwitch 漏发、进程在锁屏期间静默启动、或用户在锁屏界面输入密码尚未完成解锁的场景）
+    /// </summary>
+    private static bool SyncRealSessionLockState(bool forceQuery)
+    {
+        DateTime nowUtc = _hooks.UtcNow();
+        if (_isSessionLocked)
+        {
+            // LockWorkStation 刚发起后的 3 秒异步过渡窗内维持锁屏保护态，避免 winlogon 完成切换前被误判为已解锁
+            if ((nowUtc - _lastLockInitiatedUtc).TotalSeconds < 3.0)
+            {
+                return true;
+            }
+
+            if (!forceQuery && (nowUtc - _lastSessionLockPollUtc).TotalSeconds < 2.0)
+            {
+                return true;
+            }
+
+            _lastSessionLockPollUtc = nowUtc;
+            if (_hooks.QueryIsSessionLocked() == false)
+            {
+                HandleSessionSwitchCore(SessionSwitchReason.SessionUnlock);
+                return false;
+            }
+
+            return true;
+        }
+
+        if (!forceQuery && (nowUtc - _lastSessionLockPollUtc).TotalSeconds < 1.0)
+        {
+            return false;
+        }
+
+        _lastSessionLockPollUtc = nowUtc;
+        if (_hooks.QueryIsSessionLocked() == true)
+        {
+            HandleSessionSwitchCore(SessionSwitchReason.SessionLock);
+            return true;
+        }
+
+        return false;
     }
 
     private static void StopUnlockNotifyTimer()
@@ -1407,6 +1509,10 @@ public static class SmartLockService
 
         if (_isEnabled)
         {
+            if (IsOwnerVerificationActive && _hooks.PersistSettingsAndHistoryToDisk)
+            {
+                FaceOwnerRecognitionService.WarmupSessionsInBackground();
+            }
             _monitorTimer?.Start();
             UpdateLiveStatusText(0);
             AppLogger.Info($"[SmartLock] 智能离席锁屏已启用 (认主={IsOwnerVerificationActive}, 警戒={InputAlertIdleSeconds}s, 首检={IdleThresholdSeconds}s, 复检={RecheckIntervalSeconds}s, 退避上限={MaxRecheckBackoffSeconds}s, 倒计时={_countdownSeconds}s)");
@@ -1428,7 +1534,8 @@ public static class SmartLockService
     {
         try
         {
-            if (_isShuttingDown || !_isEnabled || _isSessionLocked || _isSuspended) return;
+            if (_isShuttingDown || !_isEnabled || _isSuspended) return;
+            if (SyncRealSessionLockState(forceQuery: false)) return;
 
             bool ownerMode = IsOwnerVerificationActive;
             // 1. 若摄像头正在抽检或认主核验中：
@@ -1596,6 +1703,10 @@ public static class SmartLockService
                 var wakeAlertEval = _timing.EvaluateAlertWindow(_hooks.UtcNow(), idleSecondsBeforeInput, ownerMode, _verifyOnInputAfterIdle);
                 if (wakeAlertEval.IsAlertArmed && Volatile.Read(ref _interactiveCameraOpCount) == 0)
                 {
+                    if (SyncRealSessionLockState(forceQuery: true))
+                    {
+                        return;
+                    }
                     _timing.ConsumeInputEdgeOnly(detectedInputTick);
                     await RunWakeInputOwnerVerificationAsync(idleSecondsBeforeInput);
                     return;
@@ -1615,6 +1726,10 @@ public static class SmartLockService
             if (idleSeconds >= _timing.NextCameraCheckAtIdleSeconds &&
                 Volatile.Read(ref _interactiveCameraOpCount) == 0)
             {
+                if (SyncRealSessionLockState(forceQuery: true))
+                {
+                    return;
+                }
                 await RunScheduledCameraCheckAsync();
                 return;
             }
@@ -1705,16 +1820,16 @@ public static class SmartLockService
 
             if (result.IsOwnerMatched)
             {
-                // 确认为原主人 -> 无感放行，平滑淡出毛玻璃遮罩并重置空闲基线
-                _timing.RecordOwnerVerifiedNow(_hooks.UtcNow());
+                // 确认为原主人 -> 无感放行，平滑淡出毛玻璃遮罩并重置空闲基线（同框多脸时不授予额外摄像头免验期）
                 _hooks.DismissCurtainWithFade();
-                ResetEffectiveIdleBaseline();
+                AcceptOwnerVerifiedInput(result);
+                string multiNote = result.FaceCount > 1 ? $"，同框 {result.FaceCount} 张近距人脸(未授予免验信任期)" : string.Empty;
                 _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 动键鼠验主通过 (相似度 {result.BestOwnerSimilarity:F2}, {result.ElapsedMilliseconds}ms)";
                 AddHistoryLog(
                     "验主通过",
                     "#DCFCE7",
                     "#15803D",
-                    $"空闲 {idleSecondsBeforeInput}s 后键鼠恢复，确认为原主人 (相似度 {result.BestOwnerSimilarity:F2} ≥ {_ownerSimilarityThreshold:F2}，耗时 {result.ElapsedMilliseconds}ms)，已放行");
+                    $"空闲 {idleSecondsBeforeInput}s 后键鼠恢复，确认为原主人 (相似度 {result.BestOwnerSimilarity:F2} ≥ {_ownerSimilarityThreshold:F2}{multiNote}，耗时 {result.ElapsedMilliseconds}ms)，已放行");
                 return;
             }
 
@@ -1738,15 +1853,29 @@ public static class SmartLockService
                     return;
                 }
 
-                // 真陌生人特征 (相似度 < 0.20) 或未启用毛玻璃罩 -> 后台异步留证（0 锁屏延迟）+ 保持遮罩直达瞬锁！
-                EnqueueStrangerEvidenceIfEnabled(result, $"空闲 {idleSecondsBeforeInput}s 后动键鼠");
-                _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 拦截非主人操作 (相似度 {result.BestOwnerSimilarity:F2}, {result.ElapsedMilliseconds}ms)";
-                AddHistoryLog(
-                    "陌生人拦截",
-                    "#FEE2E2",
-                    "#B91C1C",
-                    $"空闲 {idleSecondsBeforeInput}s 后键鼠被操作，检测到非主人人脸 (最高相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2}，耗时 {result.ElapsedMilliseconds}ms)，立即锁屏！");
-                LockWorkStationNow($"空闲 {idleSecondsBeforeInput} 秒后检测到非主人操作电脑 (相似度 {result.BestOwnerSimilarity:F2})");
+                // 真陌生人特征 (相似度 < 0.20) 或未启用毛玻璃罩 -> 区分高置信陌生人留证与疑似侧脸未确认安全锁屏
+                if (IsConfirmedStrangerSimilarity(result.BestOwnerSimilarity))
+                {
+                    EnqueueStrangerEvidenceIfEnabled(result, $"空闲 {idleSecondsBeforeInput}s 后动键鼠");
+                    _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 拦截非主人操作 (相似度 {result.BestOwnerSimilarity:F2}, {result.ElapsedMilliseconds}ms)";
+                    AddHistoryLog(
+                        "陌生人拦截",
+                        "#FEE2E2",
+                        "#B91C1C",
+                        $"空闲 {idleSecondsBeforeInput}s 后键鼠被操作，检测到非主人人脸 (最高相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2}，耗时 {result.ElapsedMilliseconds}ms)，立即锁屏！");
+                    LockWorkStationNow($"空闲 {idleSecondsBeforeInput} 秒后检测到非主人操作电脑 (相似度 {result.BestOwnerSimilarity:F2})");
+                }
+                else
+                {
+                    ClearPendingStrangerEvidence();
+                    _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 动键鼠姿态未确认锁屏 (相似度 {result.BestOwnerSimilarity:F2}, {result.ElapsedMilliseconds}ms)";
+                    AddHistoryLog(
+                        "姿态未确认",
+                        "#FEF3C7",
+                        "#B45309",
+                        $"空闲 {idleSecondsBeforeInput}s 后键鼠被操作，人脸相似度 {result.BestOwnerSimilarity:F2} 低于阈值 {_ownerSimilarityThreshold:F2}（疑似侧脸/未转正，未启用毛玻璃缓冲），已安全锁屏");
+                    LockWorkStationNow($"空闲 {idleSecondsBeforeInput} 秒后动键鼠未确认主人正脸姿态 (相似度 {result.BestOwnerSimilarity:F2})");
+                }
                 return;
             }
 
@@ -1880,10 +2009,28 @@ public static class SmartLockService
                     return;
                 }
 
-                _timing.OnRetryBackoff(currentIdleAfterCheck);
-                _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 摄像头未就绪: {result.Message}";
-                string category = result.IsCameraObstructed ? "镜头遮挡" : "设备异常";
-                AddHistoryLog(category, "#FEF3C7", "#B45309", $"空闲 {currentIdleAfterCheck}s · {result.Message}（复检退避已归零，将在默认 {RecheckIntervalSeconds}s 后重试）");
+                if (result.IsCameraBusy)
+                {
+                    _timing.OnRetryBackoff(currentIdleAfterCheck);
+                    _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 摄像头被外部应用占用: {result.Message}";
+                    AddHistoryLog("设备占用", "#FEF3C7", "#B45309", $"空闲 {currentIdleAfterCheck}s · {result.Message}（将在默认 {RecheckIntervalSeconds}s 后重试）");
+                    return;
+                }
+
+                _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 摄像头未就绪，进入安全核验: {result.Message}";
+                if (_countdownSeconds <= 0)
+                {
+                    AddHistoryLog("设备异常锁屏", "#FEE2E2", "#B91C1C", $"空闲 {currentIdleAfterCheck}s · {result.Message}，零倒计时配置下按安全策略锁屏");
+                    LockWorkStationNow($"空闲 {currentIdleAfterCheck} 秒且摄像头不可用 ({result.Message})");
+                    return;
+                }
+
+                AddHistoryLog("设备异常复核", "#FEF3C7", "#B45309", $"空闲 {currentIdleAfterCheck}s · {result.Message}，启动 {_countdownSeconds}s 安全核验，截止仍不可用将锁屏");
+                StartCountdown(
+                    _countdownSeconds,
+                    requireOwnerVerification: ownerMode,
+                    isWakeInputPrompt: false,
+                    initialHint: "摄像头暂时不可用：系统将继续尝试核验，截止时间仍无法确认在岗将自动锁屏");
                 return;
             }
 
@@ -1893,10 +2040,10 @@ public static class SmartLockService
                 {
                     if (inputOccurredDuringCheck)
                     {
-                        _timing.RecordOwnerVerifiedNow(_hooks.UtcNow());
-                        ResetEffectiveIdleBaseline();
+                        AcceptOwnerVerifiedInput(result);
+                        string multiNote = result.FaceCount > 1 ? $"，同框 {result.FaceCount} 张近距人脸(未授予免验信任期)" : string.Empty;
                         _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 主人恢复操作 (相似度 {result.BestOwnerSimilarity:F2}, {result.ElapsedMilliseconds}ms)";
-                        AddHistoryLog("验主通过", "#DCFCE7", "#15803D", $"抽检期间键鼠恢复，确认为原主人 (相似度 {result.BestOwnerSimilarity:F2}，耗时 {result.ElapsedMilliseconds}ms)，已重置空闲计时与复检退避");
+                        AddHistoryLog("验主通过", "#DCFCE7", "#15803D", $"抽检期间键鼠恢复，确认为原主人 (相似度 {result.BestOwnerSimilarity:F2}{multiNote}，耗时 {result.ElapsedMilliseconds}ms)，已重置空闲计时与复检退避");
                     }
                     else
                     {
@@ -1958,16 +2105,30 @@ public static class SmartLockService
                         return;
                     }
 
-                    // 巡检期间伴随键鼠操作或未启用毛玻璃罩 -> 异步留证 + 立即瞬锁！
+                    // 巡检期间伴随键鼠操作或未启用毛玻璃罩 -> 立即锁屏（仅高置信非主人保存入侵留证）
                     string actionNote = inputOccurredDuringCheck ? "且正在操作键鼠" : "正在屏幕前停留/查看";
-                    EnqueueStrangerEvidenceIfEnabled(result, inputOccurredDuringCheck ? "定时巡检(操作键鼠)" : "定时巡检(屏前停留)");
-                    _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 发现非主人 (相似度 {result.BestOwnerSimilarity:F2}, 立即锁屏)";
-                    AddHistoryLog(
-                        "陌生人拦截",
-                        "#FEE2E2",
-                        "#B91C1C",
-                        $"空闲 {currentIdleAfterCheck}s · 检测到非主人人脸{actionNote} (最高相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2}，耗时 {result.ElapsedMilliseconds}ms)，立即锁屏！");
-                    LockWorkStationNow($"定时巡检检测到非主人人脸{actionNote} (相似度 {result.BestOwnerSimilarity:F2})");
+                    if (IsConfirmedStrangerSimilarity(result.BestOwnerSimilarity))
+                    {
+                        EnqueueStrangerEvidenceIfEnabled(result, inputOccurredDuringCheck ? "定时巡检(操作键鼠)" : "定时巡检(屏前停留)");
+                        _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 发现非主人 (相似度 {result.BestOwnerSimilarity:F2}, 立即锁屏)";
+                        AddHistoryLog(
+                            "陌生人拦截",
+                            "#FEE2E2",
+                            "#B91C1C",
+                            $"空闲 {currentIdleAfterCheck}s · 检测到非主人人脸{actionNote} (最高相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2}，耗时 {result.ElapsedMilliseconds}ms)，立即锁屏！");
+                        LockWorkStationNow($"定时巡检检测到非主人人脸{actionNote} (相似度 {result.BestOwnerSimilarity:F2})");
+                    }
+                    else
+                    {
+                        ClearPendingStrangerEvidence();
+                        _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 巡检姿态未确认锁屏 (相似度 {result.BestOwnerSimilarity:F2})";
+                        AddHistoryLog(
+                            "姿态未确认",
+                            "#FEF3C7",
+                            "#B45309",
+                            $"空闲 {currentIdleAfterCheck}s · 巡检人脸相似度 {result.BestOwnerSimilarity:F2} 低于阈值 {_ownerSimilarityThreshold:F2}（{actionNote}，疑似侧脸/未转正），已执行安全锁屏");
+                        LockWorkStationNow($"定时巡检未确认主人正脸姿态 (相似度 {result.BestOwnerSimilarity:F2})");
+                    }
                     return;
                 }
 
@@ -2084,8 +2245,7 @@ public static class SmartLockService
 
             if (result.IsSuccess && result.IsOwnerMatched)
             {
-                _timing.RecordOwnerVerifiedNow(_hooks.UtcNow());
-                ResetEffectiveIdleBaseline();
+                AcceptOwnerVerifiedInput(result);
                 CancelCountdown($"{triggerSource}，核验确认为原主人 (相似度 {result.BestOwnerSimilarity:F2})，已取消锁屏", logCancel: true);
                 return;
             }
@@ -2097,7 +2257,7 @@ public static class SmartLockService
                 {
                     RememberPendingStrangerEvidence(result, "倒计时期间试图取消");
                 }
-                else
+                else if (IsConfirmedStrangerSimilarity(result.BestOwnerSimilarity))
                 {
                     EnqueueStrangerEvidenceIfEnabled(result, "倒计时期间试图取消");
                     AddHistoryLog(
@@ -2106,6 +2266,17 @@ public static class SmartLockService
                         "#B91C1C",
                         $"{triggerSource}，识别到非主人人脸试图取消倒计时 (相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})，立即锁屏！");
                     LockWorkStationNow($"{triggerSource}且识别到非主人人脸 (相似度 {result.BestOwnerSimilarity:F2})");
+                    return;
+                }
+                else
+                {
+                    ClearPendingStrangerEvidence();
+                    AddHistoryLog(
+                        "姿态未确认",
+                        "#FEF3C7",
+                        "#B45309",
+                        $"{triggerSource}，人脸相似度 {result.BestOwnerSimilarity:F2} 低于阈值 {_ownerSimilarityThreshold:F2}（疑似侧脸/未转正，未启用毛玻璃缓冲），已安全锁屏");
+                    LockWorkStationNow($"{triggerSource}但未确认主人正脸姿态 (相似度 {result.BestOwnerSimilarity:F2})");
                     return;
                 }
             }
@@ -2246,9 +2417,8 @@ public static class SmartLockService
                 {
                     if (_countdownIsWakePrompt || inputOccurredDuringFinalCheck)
                     {
-                        // 终检期间主人已动键鼠或属于唤醒核验：重置基线与退避，避免下一 250ms 周期再次重复触发动键鼠验主
-                        _timing.RecordOwnerVerifiedNow(_hooks.UtcNow());
-                        ResetEffectiveIdleBaseline();
+                        // 终检期间主人已动键鼠或属于唤醒核验：重置基线与退避，避免下一 250ms 周期再次重复触发动键鼠验主（多脸时不留免验时间戳）
+                        AcceptOwnerVerifiedInput(result);
                     }
                     else
                     {
@@ -2264,12 +2434,27 @@ public static class SmartLockService
 
                 if (result.IsSuccess && result.IsStrangerDetected)
                 {
-                    EnqueueStrangerEvidenceIfEnabled(result, "倒计时终检发现非主人");
-                    AddHistoryLog(
-                        "陌生人拦截",
-                        "#FEE2E2",
-                        "#B91C1C",
-                        $"倒计时终检检测到非主人人脸 (相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})，立即锁屏！");
+                    if (IsConfirmedStrangerSimilarity(result.BestOwnerSimilarity))
+                    {
+                        EnqueueStrangerEvidenceIfEnabled(result, "倒计时终检发现非主人");
+                        AddHistoryLog(
+                            "陌生人拦截",
+                            "#FEE2E2",
+                            "#B91C1C",
+                            $"倒计时终检检测到非主人人脸 (相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})，立即锁屏！");
+                    }
+                    else
+                    {
+                        (hadPendingStranger, pendingSim, pendingScene) = FlushPendingStrangerEvidenceAndLogIfAny();
+                        if (!hadPendingStranger)
+                        {
+                            AddHistoryLog(
+                                "姿态未确认",
+                                "#FEF3C7",
+                                "#B45309",
+                                $"倒计时终检人脸相似度 {result.BestOwnerSimilarity:F2} 仍低于阈值 {_ownerSimilarityThreshold:F2}（疑似侧脸/看副屏未转正），已执行安全锁屏");
+                        }
+                    }
                 }
                 else
                 {
@@ -2281,7 +2466,11 @@ public static class SmartLockService
                 CloseCountdownBanner();
                 string ownerLockReason = result.IsSuccess
                     ? (result.IsStrangerDetected
-                        ? $"倒计时终检检测到非主人人脸 (相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})"
+                        ? (IsConfirmedStrangerSimilarity(result.BestOwnerSimilarity)
+                            ? $"倒计时终检检测到非主人人脸 (相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})"
+                            : (hadPendingStranger
+                                ? $"{pendingScene}复核超时，未确认为原主人 (初检相似度 {pendingSim:F2})"
+                                : $"倒计时终检未确认主人正脸姿态 (相似度 {result.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})"))
                         : (hadPendingStranger
                             ? $"{pendingScene}复核超时，未确认为原主人 (初检相似度 {pendingSim:F2})"
                             : (_countdownIsWakePrompt
@@ -2423,8 +2612,7 @@ public static class SmartLockService
                 {
                     if (_countdownIsWakePrompt || _countdownInputOccurredDuringAutoVerify)
                     {
-                        _timing.RecordOwnerVerifiedNow(_hooks.UtcNow());
-                        ResetEffectiveIdleBaseline();
+                        AcceptOwnerVerifiedInput(finalResult);
                     }
                     else
                     {
@@ -2464,12 +2652,27 @@ public static class SmartLockService
 
                     if (finalResult != null && finalResult.IsSuccess && finalResult.IsStrangerDetected)
                     {
-                        EnqueueStrangerEvidenceIfEnabled(finalResult, "倒计时终检发现非主人");
-                        AddHistoryLog(
-                            "陌生人拦截",
-                            "#FEE2E2",
-                            "#B91C1C",
-                            $"倒计时自动核验结束，检测到非主人人脸 (相似度 {finalResult.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})，立即锁屏！");
+                        if (IsConfirmedStrangerSimilarity(finalResult.BestOwnerSimilarity))
+                        {
+                            EnqueueStrangerEvidenceIfEnabled(finalResult, "倒计时终检发现非主人");
+                            AddHistoryLog(
+                                "陌生人拦截",
+                                "#FEE2E2",
+                                "#B91C1C",
+                                $"倒计时自动核验结束，检测到非主人人脸 (相似度 {finalResult.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})，立即锁屏！");
+                        }
+                        else
+                        {
+                            (hadPendingStranger, pendingSim, pendingScene) = FlushPendingStrangerEvidenceAndLogIfAny();
+                            if (!hadPendingStranger)
+                            {
+                                AddHistoryLog(
+                                    "姿态未确认",
+                                    "#FEF3C7",
+                                    "#B45309",
+                                    $"倒计时自动核验结束，人脸相似度 {finalResult.BestOwnerSimilarity:F2} 仍低于阈值 {_ownerSimilarityThreshold:F2}（疑似侧脸/看副屏未转正），已执行安全锁屏");
+                            }
+                        }
                     }
                     else
                     {
@@ -2480,7 +2683,11 @@ public static class SmartLockService
                     CloseCountdownBanner();
                     string ownerLockReason = finalResult != null && finalResult.IsSuccess
                         ? (finalResult.IsStrangerDetected
-                            ? $"倒计时自动核验检测到非主人人脸 (相似度 {finalResult.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})"
+                            ? (IsConfirmedStrangerSimilarity(finalResult.BestOwnerSimilarity)
+                                ? $"倒计时自动核验检测到非主人人脸 (相似度 {finalResult.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})"
+                                : (hadPendingStranger
+                                    ? $"{pendingScene}复核超时，未确认为原主人 (初检相似度 {pendingSim:F2})"
+                                    : $"倒计时自动核验未确认主人正脸姿态 (相似度 {finalResult.BestOwnerSimilarity:F2} < {_ownerSimilarityThreshold:F2})"))
                             : (hadPendingStranger
                                 ? $"{pendingScene}复核超时，未确认为原主人 (初检相似度 {pendingSim:F2})"
                                 : (_countdownIsWakePrompt
@@ -2793,6 +3000,12 @@ public static class SmartLockService
 
     private static void RememberPendingStrangerEvidence(FaceDetectionResult result, string triggerScene)
     {
+        // 仅当相似度处于高置信非主人区间 (< Min(0.32, 阈值-0.05)) 时才暂存为入侵证据，防止本人侧脸/看副屏帧在超时后误写入入侵留证相册
+        if (!IsConfirmedStrangerSimilarity(result.BestOwnerSimilarity))
+        {
+            return;
+        }
+
         bool hasNewPhoto = _intruderCaptureEnabled && result.StrangerEvidence != null;
         if (hasNewPhoto)
         {

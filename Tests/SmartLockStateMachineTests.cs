@@ -5,6 +5,7 @@ using System.Threading;
 using Microsoft.Win32;
 using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Services;
+using Windows.Win32.System.RemoteDesktop;
 
 namespace RestoreDesktopIcons.Tests;
 
@@ -24,6 +25,7 @@ internal static class SmartLockStateMachineTests
 
         public bool OwnerModelAvailable { get; set; } = true;
         public int EnrolledSampleCount { get; set; } = 3;
+        public bool? SimulatedOsSessionLocked { get; set; }
 
         public bool CurtainActive { get; private set; }
         public bool CurtainHoldingForLock { get; private set; }
@@ -51,6 +53,7 @@ internal static class SmartLockStateMachineTests
                 tick = LastInputTickMs;
                 return true;
             },
+            QueryIsSessionLocked = () => SimulatedOsSessionLocked,
             IsOwnerModelAvailable = () => OwnerModelAvailable,
             GetEnrolledSampleCount = () => EnrolledSampleCount,
             DetectPresenceAsync = (dev, preview, ct, verifyOwner, threshold, captureEv) =>
@@ -230,6 +233,14 @@ internal static class SmartLockStateMachineTests
         IsCameraObstructed = false,
         IsCameraHardwareMissing = false,
         UsedOwnerVerification = true,
+        Message = "摄像头抽帧失败: 媒体类型不受支持"
+    };
+
+    private static FaceDetectionResult MakeCameraBusyResult() => new()
+    {
+        IsSuccess = false,
+        IsCameraBusy = true,
+        UsedOwnerVerification = true,
         Message = "摄像头正被其他应用独占占用"
     };
 
@@ -273,7 +284,12 @@ internal static class SmartLockStateMachineTests
             ("T17_边界修复_留证元数据防错配_断流回退文案刷新_多脸信任倒数防负无穷溢出_基础模式取消发StateChanged", T17_EvidenceConsistency_StreamFallbackHint_MultiFaceStatusOverflow_BasicCancelEventAsync),
             ("T18_场景策略预设_三档原子切换_自定义自动识别_警戒待验防绕过拦截", T18_ScenePresets_AtomicApply_CustomDetect_AntiBypassAsync),
             ("T19_全可配置退避上限_关闭0s_高上限600s平滑×1.5_运行中收紧上限立即重排_首检大于上限无异常", T19_ConfigurableMaxBackoff_Zero_600s_DynamicTighten_IdleGtCapAsync),
-            ("T20_自定义策略槽位_记忆保存_预设与自定义往返恢复_重启还原_警戒防绕过", T20_CustomPresetSlot_Memory_Restore_Reload_AntiBypassAsync)
+            ("T20_自定义策略槽位_记忆保存_预设与自定义往返恢复_重启还原_警戒防绕过", T20_CustomPresetSlot_Memory_Restore_Reload_AntiBypassAsync),
+            ("T21_锁屏幽灵循环修复_已锁屏启动禁巡检_锁屏输密码不抢镜头_事件漏发自愈", T21_SessionLockGhostLoopFix_StartLocked_NoUnlockCameraSteal_AutoHealAsync),
+            ("T22_侧脸未确认与真陌生人分流_不污染留证相册_多脸唤醒不留免验窗_WTS接口校验", T22_SidePoseVsTrueStranger_NoFalseIntruderAlbum_MultiFaceWakeTrustAsync),
+            ("T23_摄像头普通故障_持续异常进入倒计时并到期安全锁屏", T23_CameraFailureSafety_PersistentFailureLocksAsync),
+            ("T24_摄像头普通故障_零倒计时立即锁屏与短暂故障恢复", T24_CameraFailureSafety_ZeroCountdownAndRecoveryAsync),
+            ("T25_摄像头确认外部占用_保持退避复检且不误锁", T25_CameraFailureSafety_KnownBusyRetriesWithoutLockAsync)
         };
 
         int passed = 0;
@@ -538,7 +554,7 @@ internal static class SmartLockStateMachineTests
             OnDetectPresence = (_, _, _, _) =>
             {
                 callIdxF++;
-                return Task.FromResult(callIdxF <= 2 ? MakeOwnerResult() : MakeDeviceErrorResult());
+                return Task.FromResult(callIdxF <= 2 ? MakeOwnerResult() : MakeCameraBusyResult());
             }
         };
         SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, recheckSec: 120));
@@ -1018,7 +1034,7 @@ internal static class SmartLockStateMachineTests
         // C. 微信/腾讯会议独占摄像头（非拔出、非黑帧遮挡）-> 保持兼容不误锁开会
         var hBusy = new FakeSmartLockHarness
         {
-            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeDeviceErrorResult())
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeCameraBusyResult())
         };
         SmartLockService.InstallTestHooksAndReset(hBusy.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, strictNoFace: true));
         hBusy.AdvanceSeconds(25);
@@ -1328,6 +1344,224 @@ internal static class SmartLockStateMachineTests
         Assert(!SmartLockService.ApplyCustomTiming(new SmartLockTimingConfig(300, 300, 600, 60)), "警戒待验态必须拦截 ApplyCustomTiming");
         Assert(SmartLockService.IdleThresholdSeconds == 75 && h.LockCallCount == 1, "被拦截后参数不变且陌生人立即瞬锁");
         await Task.CompletedTask;
+    }
+
+    private static async Task T21_SessionLockGhostLoopFix_StartLocked_NoUnlockCameraSteal_AutoHealAsync()
+    {
+        // A. 复现 11-23 18:38 真实日志故障：程序在系统已锁屏状态下启动时，必须立即进入暂停态，绝不循环唤醒摄像头或重复调用 LockWorkStation
+        var hLockedStart = new FakeSmartLockHarness
+        {
+            SimulatedOsSessionLocked = true,
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(hLockedStart.BuildHooks(), CreateOwnerSettings(idleSec: 120, recheckSec: 30, alertSec: 10, countdownSec: 5));
+        Assert(SmartLockService.GetRuntimeSnapshot().IsSessionLocked, "A: 启动时若系统已锁屏，快照 IsSessionLocked 必须立即为 true");
+
+        for (int round = 0; round < 3; round++)
+        {
+            hLockedStart.AdvanceSeconds(130);
+            await SmartLockService.ProcessMonitorTickAsync();
+        }
+        Assert(hLockedStart.DetectPresenceCallCount == 0 && hLockedStart.LockCallCount == 0,
+            $"A: 已锁屏启动期间绝不能后台唤醒摄像头或重复锁屏，实际 Detect={hLockedStart.DetectPresenceCallCount}, Lock={hLockedStart.LockCallCount}");
+
+        // B. 复现 11-23 18:55:13 故障：用户在 Windows 锁屏界面动键鼠输密码（SessionUnlock 尚未发出）时，绝不能抢占摄像头做 WakeInputOwnerVerify
+        hLockedStart.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hLockedStart.DetectPresenceCallCount == 0, "B: 锁屏界面输密码动键鼠期间绝不应与系统解锁争抢摄像头");
+
+        // C. 解锁后（即使 SystemEvents.SessionSwitch 漏发，WTS 实时状态变为已解锁）也应自动恢复从 0s 开始正常巡检
+        hLockedStart.SimulatedOsSessionLocked = false;
+        hLockedStart.AdvanceSeconds(3);
+        await SmartLockService.ProcessMonitorTickAsync();
+        var afterAutoUnlock = SmartLockService.GetRuntimeSnapshot();
+        Assert(!afterAutoUnlock.IsSessionLocked && afterAutoUnlock.CurrentIdleSeconds == 0,
+            "C: WTS 探测到会话已解锁后应自动自愈恢复并归零空闲基线");
+
+        // D. LockWorkStationNow 返回 true 但系统未补发 SessionLock 事件时，也不得再次陷入每轮重复开摄像头锁屏死循环
+        var hNoEvent = new FakeSmartLockHarness
+        {
+            SimulatedOsSessionLocked = null,
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(hNoEvent.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 0));
+        hNoEvent.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hNoEvent.LockCallCount == 1 && SmartLockService.GetRuntimeSnapshot().IsSessionLocked, "D: 首次无人应调用锁屏并立即置入锁屏保护态");
+
+        hNoEvent.AdvanceSeconds(120);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hNoEvent.DetectPresenceCallCount == 1 && hNoEvent.LockCallCount == 1,
+            "D: 未收到 SessionUnlock 前绝不应再次唤醒摄像头或二次调用 LockWorkStation");
+
+        // E. 运行中用户按 Win+L 锁屏但 SessionLock 事件延迟未到：到达唤醒验主点前 WTS 强制核查必须拦截摄像头调用
+        var hMissedLockEvent = new FakeSmartLockHarness
+        {
+            SimulatedOsSessionLocked = false,
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeOwnerResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(hMissedLockEvent.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20));
+        hMissedLockEvent.AdvanceSeconds(25);
+        hMissedLockEvent.SimulatedOsSessionLocked = true; // 模拟已在锁屏界面但未触发 SessionSwitch 事件
+        hMissedLockEvent.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hMissedLockEvent.DetectPresenceCallCount == 0 && SmartLockService.GetRuntimeSnapshot().IsSessionLocked,
+            "E: 唤醒摄像头前 WTS 检出已锁屏必须立即拦截摄像头调用并同步锁屏状态");
+    }
+
+    private static async Task T22_SidePoseVsTrueStranger_NoFalseIntruderAlbum_MultiFaceWakeTrustAsync()
+    {
+        // A. 复现 11-24 09:13 / 11-23 23:00 真实日志：本人看副屏/侧脸（初检 0.50 -> 5s 结束 0.39，阈值 0.55）
+        //    必须严格执行安全锁屏，但归类为【姿态未确认】，绝不打红标【陌生人拦截】且绝不污染入侵抓拍相册！
+        var hSidePose = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.50, withEvidence: true)),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByDeadline = true,
+                FinalResult = MakeStrangerResult(sim: 0.39, withEvidence: true)
+            })
+        };
+        var settings55 = CreateOwnerSettings(idleSec: 120, alertSec: 20, countdownSec: 5, privacyCurtain: true, intruderCapture: true);
+        settings55.SmartLockOwnerSimilarityThreshold = 0.55;
+        SmartLockService.InstallTestHooksAndReset(hSidePose.BuildHooks(), settings55);
+
+        hSidePose.AdvanceSeconds(30);
+        hSidePose.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync(); // 0.50 -> 启动 5s 毛玻璃正脸复核
+        Assert(SmartLockService.IsCountingDown, "A: 0.50 < 0.55 应启动 5s 毛玻璃正脸复核");
+
+        hSidePose.AdvanceSeconds(5);
+        await SmartLockService.ProcessMonitorTickAsync(); // 0.39 超时 -> 安全锁屏，但不留入侵照
+        Assert(hSidePose.LockCallCount == 1, "A: 侧脸超时未转正仍必须严格执行安全锁屏");
+        Assert(hSidePose.CapturedEvidence.Count == 0,
+            $"A: [0.32, 0.55) 疑似本人侧脸超时不应污染入侵抓拍相册，实际留证数={hSidePose.CapturedEvidence.Count}");
+        var sideLogs = SmartLockService.GetHistoryLogs();
+        Assert(sideLogs.Any(l => l.Category == "姿态未确认") && !sideLogs.Any(l => l.Category == "陌生人拦截"),
+            "A: 日志应记录为【姿态未确认】而非红标【陌生人拦截】");
+
+        // B. 复现 11-23 11:43 真非主人场景（初检 0.25 -> 5s 结束 0.23 < 0.32，阈值 0.55）：必须记录【陌生人拦截】并保存证据！
+        var hRealStranger = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.25, withEvidence: true)),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByDeadline = true,
+                FinalResult = MakeStrangerResult(sim: 0.23, withEvidence: true)
+            })
+        };
+        SmartLockService.InstallTestHooksAndReset(hRealStranger.BuildHooks(), settings55);
+        hRealStranger.AdvanceSeconds(120);
+        await SmartLockService.ProcessMonitorTickAsync();
+        hRealStranger.AdvanceSeconds(5);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hRealStranger.LockCallCount == 1 && hRealStranger.CapturedEvidence.Count == 1,
+            "B: 相似度 < 0.32 的真非主人超时必须锁屏并保存入侵抓拍证据");
+        Assert(SmartLockService.GetHistoryLogs().Any(l => l.Category == "陌生人拦截"), "B: 应记录红标【陌生人拦截】");
+
+        // C. 动键鼠验主遇到同框多脸 (FaceCount == 2) 且首检(10s) < 警戒(20s) 时：放行当前操作但不授予摄像头免验信任时间戳
+        var hMultiWake = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeOwnerResult(sim: 0.72, faceCount: 2))
+        };
+        SmartLockService.InstallTestHooksAndReset(hMultiWake.BuildHooks(), CreateOwnerSettings(idleSec: 10, recheckSec: 60, alertSec: 20));
+        // 先独处认主建立旧信任时间戳，随后推进 25s 触发同框多脸动键鼠验主
+        hMultiWake.OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeOwnerResult(sim: 0.78, faceCount: 1));
+        hMultiWake.AdvanceSeconds(10);
+        await SmartLockService.ProcessMonitorTickAsync();
+        hMultiWake.AdvanceSeconds(25);
+        hMultiWake.OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeOwnerResult(sim: 0.72, faceCount: 2));
+        hMultiWake.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hMultiWake.LockCallCount == 0, "C: 主人在场操作键鼠应正常放行");
+        Assert(SmartLockService.GetHistoryLogs().First().Detail.Contains("同框 2 张近距人脸"), "C: 日志应明确标注同框多脸未授予免验信任期");
+
+        // D. Windows 11 实测未知 SessionFlags=14 时通过输入桌面兜底；标准锁标志 + Default 在锁屏界面也可能出现，必须保持未知而非假解锁
+        Assert(IdleDetectionService.ClassifySessionLockState(WTS_CONNECTSTATE_CLASS.WTSActive, 14, "Default") == false,
+            "未知 WTS 标志 + Default 输入桌面必须判定为已解锁");
+        Assert(IdleDetectionService.ClassifySessionLockState(WTS_CONNECTSTATE_CLASS.WTSActive, 14, "Winlogon") == true,
+            "未知 WTS 标志 + Winlogon 输入桌面必须判定为已锁屏");
+        Assert(IdleDetectionService.ClassifySessionLockState(WTS_CONNECTSTATE_CLASS.WTSActive, 14, null) == null,
+            "未知 WTS 标志且输入桌面查询失败时必须保持未知");
+        Assert(IdleDetectionService.ClassifySessionLockState(WTS_CONNECTSTATE_CLASS.WTSActive, 1, null) == false,
+            "标准 WTS_SESSIONSTATE_UNLOCK 不得依赖输入桌面兜底");
+        Assert(IdleDetectionService.ClassifySessionLockState(WTS_CONNECTSTATE_CLASS.WTSActive, 0, "Default") == null,
+            "Windows 11 锁屏界面也可能返回 Default；标准锁标志与 Default 冲突时必须保持未知并等待真实解锁事件");
+        _ = IdleDetectionService.TryQueryIsSessionLocked();
+    }
+
+    private static async Task T23_CameraFailureSafety_PersistentFailureLocksAsync()
+    {
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeDeviceErrorResult()),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByDeadline = true,
+                FinalResult = MakeDeviceErrorResult()
+            })
+        };
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5));
+
+        h.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCountingDown && h.LockCallCount == 0,
+            "普通摄像头异常必须进入倒计时，不得无限退避");
+
+        h.AdvanceMilliseconds(250);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(h.LockCallCount == 1 && !SmartLockService.IsCountingDown,
+            "倒计时结束摄像头仍不可用必须安全锁屏一次");
+    }
+
+    private static async Task T24_CameraFailureSafety_ZeroCountdownAndRecoveryAsync()
+    {
+        var immediate = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeDeviceErrorResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(immediate.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 0));
+        immediate.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(immediate.LockCallCount == 1, "零倒计时配置下普通摄像头异常必须立即锁屏");
+
+        var recovered = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeDeviceErrorResult()),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByMatch = true,
+                FinalResult = MakeOwnerResult(0.82)
+            })
+        };
+        SmartLockService.InstallTestHooksAndReset(recovered.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5));
+        recovered.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        recovered.AdvanceMilliseconds(250);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(recovered.LockCallCount == 0 && !SmartLockService.IsCountingDown,
+            "倒计时内确认主人必须取消锁屏");
+    }
+
+    private static async Task T25_CameraFailureSafety_KnownBusyRetriesWithoutLockAsync()
+    {
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeCameraBusyResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, recheckSec: 120));
+
+        h.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(!SmartLockService.IsCountingDown && h.LockCallCount == 0,
+            "确认的视频占用不得触发锁屏倒计时");
+        Assert(SmartLockService.GetRuntimeSnapshot().Phase == SmartLockMonitorPhase.RetryBackoff,
+            "确认的视频占用应保持默认复检退避");
+
+        h.AdvanceSeconds(120);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(h.DetectPresenceCallCount == 2 && h.LockCallCount == 0,
+            "确认的视频占用应按默认间隔再次检测");
     }
 }
 #endif
