@@ -38,6 +38,9 @@ OpenDesktop
 SetThreadDesktop
 CloseWindowStation
 CloseDesktop
+OpenInputDesktop
+GetUserObjectInformation
+USER_OBJECT_INFORMATION_INDEX
 FindWindow
 FindWindowEx
 EnumWindows
@@ -75,3 +78,10 @@ LockWorkStation
 SetWindowPos
 GetWindowLong
 SetWindowLong
+WTSQuerySessionInformation
+WTSFreeMemory
+WTSINFOEXW
+WTS_INFO_CLASS
+WTS_CONNECTSTATE_CLASS
+WTS_SESSIONSTATE_LOCK
+WTS_SESSIONSTATE_UNLOCK
