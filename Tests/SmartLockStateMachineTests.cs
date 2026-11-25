@@ -289,7 +289,8 @@ internal static class SmartLockStateMachineTests
             ("T22_侧脸未确认与真陌生人分流_不污染留证相册_多脸唤醒不留免验窗_WTS接口校验", T22_SidePoseVsTrueStranger_NoFalseIntruderAlbum_MultiFaceWakeTrustAsync),
             ("T23_摄像头普通故障_持续异常进入倒计时并到期安全锁屏", T23_CameraFailureSafety_PersistentFailureLocksAsync),
             ("T24_摄像头普通故障_零倒计时立即锁屏与短暂故障恢复", T24_CameraFailureSafety_ZeroCountdownAndRecoveryAsync),
-            ("T25_摄像头确认外部占用_保持退避复检且不误锁", T25_CameraFailureSafety_KnownBusyRetriesWithoutLockAsync)
+            ("T25_摄像头确认外部占用_保持退避复检且不误锁", T25_CameraFailureSafety_KnownBusyRetriesWithoutLockAsync),
+            ("T26_定时巡检未预期异常_限时截止锁屏与零倒计时立即锁屏", T26_UnexpectedCameraException_SafetyDeadlineAsync)
         };
 
         int passed = 0;
@@ -1562,6 +1563,43 @@ internal static class SmartLockStateMachineTests
         await SmartLockService.ProcessMonitorTickAsync();
         Assert(h.DetectPresenceCallCount == 2 && h.LockCallCount == 0,
             "确认的视频占用应按默认间隔再次检测");
+    }
+
+    private static async Task T26_UnexpectedCameraException_SafetyDeadlineAsync()
+    {
+        static Task<FaceDetectionResult> UnexpectedFailure() =>
+            Task.FromException<FaceDetectionResult>(new InvalidOperationException("unexpected native failure"));
+
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => UnexpectedFailure(),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByDeadline = true,
+                FinalResult = MakeDeviceErrorResult()
+            })
+        };
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5));
+
+        h.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCountingDown && h.LockCallCount == 0,
+            "定时巡检未预期异常必须进入安全倒计时，不得无限退避");
+
+        h.AdvanceMilliseconds(250);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(h.LockCallCount == 1 && !SmartLockService.IsCountingDown,
+            "未预期异常在倒计时截止仍未恢复时必须锁屏一次");
+
+        var immediate = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => UnexpectedFailure()
+        };
+        SmartLockService.InstallTestHooksAndReset(immediate.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 0));
+        immediate.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(immediate.LockCallCount == 1,
+            "零倒计时配置下未预期异常必须立即锁屏");
     }
 }
 #endif
