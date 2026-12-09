@@ -35,6 +35,11 @@ public sealed class IntruderEvidenceRecord
     public string FullTimeText => Timestamp.ToString("yyyy-MM-dd HH:mm:ss");
 
     [JsonIgnore]
+    public bool IsPoseUnconfirmed =>
+        !string.IsNullOrEmpty(TriggerScene) &&
+        TriggerScene.Contains("姿态未确认", StringComparison.Ordinal);
+
+    [JsonIgnore]
     public string ScoreSummary => BestSimilarity >= 0
         ? $"相似度 {BestSimilarity:F2} < 阈值 {Threshold:F2}"
         : $"未匹配原主人 (阈值 {Threshold:F2})";
@@ -399,15 +404,19 @@ public static class IntruderEvidenceService
             }
             EnsureLoadedLocked();
 
+            string normalizedScene = string.IsNullOrWhiteSpace(triggerScene) ? "非主人拦截" : triggerScene.Trim();
+            bool isPoseUnconfirmed = normalizedScene.Contains("姿态未确认", StringComparison.Ordinal);
+
             record = new IntruderEvidenceRecord
             {
                 Id = id,
                 Timestamp = now,
                 FileName = fileName,
-                TriggerScene = string.IsNullOrWhiteSpace(triggerScene) ? "非主人拦截" : triggerScene.Trim(),
+                TriggerScene = normalizedScene,
                 BestSimilarity = Math.Round(bestSimilarity, 3),
                 Threshold = Math.Round(threshold, 2),
-                IsRead = false
+                // 姿态未确认([0.32, 阈值))仅留存抓拍供主人回看识别角度，默认标为已读，不触发解锁红色托盘入侵报警
+                IsRead = isPoseUnconfirmed
             };
 
             _records.Insert(0, record);
@@ -484,11 +493,16 @@ public static class IntruderEvidenceService
             using var whiteBrush = new SolidBrush(Color.White);
             using var landmarkBrush = new SolidBrush(Color.FromArgb(235, 253, 224, 71));
 
+            bool isPoseUnconfirmed = !string.IsNullOrEmpty(triggerScene) &&
+                                     triggerScene.Contains("姿态未确认", StringComparison.Ordinal);
+
             foreach (var face in faces)
             {
                 Color accentColor = face.IsOwner
                     ? Color.FromArgb(240, 34, 197, 94)
-                    : Color.FromArgb(245, 239, 68, 68);
+                    : (isPoseUnconfirmed
+                        ? Color.FromArgb(245, 245, 158, 11)
+                        : Color.FromArgb(245, 239, 68, 68));
 
                 using var boxPen = new Pen(accentColor, strokeWidth);
                 g.DrawRectangle(boxPen, face.Box.X, face.Box.Y, face.Box.Width, face.Box.Height);
@@ -503,7 +517,9 @@ public static class IntruderEvidenceService
 
                 string label = face.IsOwner
                     ? $"主人 · {face.Similarity:F2}"
-                    : (face.Similarity >= 0 ? $"非主人 · 相似度 {face.Similarity:F2}" : "非主人");
+                    : (isPoseUnconfirmed
+                        ? (face.Similarity >= 0 ? $"姿态未确认 · 相似度 {face.Similarity:F2}" : "姿态未确认")
+                        : (face.Similarity >= 0 ? $"非主人 · 相似度 {face.Similarity:F2}" : "非主人"));
 
                 SizeF textSize = g.MeasureString(label, tagFont);
                 float padX = 7f;
@@ -527,10 +543,13 @@ public static class IntruderEvidenceService
             using var barBgBrush = new SolidBrush(Color.FromArgb(212, 15, 23, 42));
             g.FillRectangle(barBgBrush, 0, barTop, width, barHeight);
 
-            using var accentLinePen = new Pen(Color.FromArgb(230, 239, 68, 68), 2f);
+            using var accentLinePen = new Pen(
+                isPoseUnconfirmed ? Color.FromArgb(230, 245, 158, 11) : Color.FromArgb(230, 239, 68, 68),
+                2f);
             g.DrawLine(accentLinePen, 0, barTop, width, barTop);
 
-            string leftText = $"[入侵拦截]  {timestamp:yyyy-MM-dd HH:mm:ss}  |  {triggerScene}";
+            string barPrefix = isPoseUnconfirmed ? "[姿态未确认]" : "[入侵拦截]";
+            string leftText = $"{barPrefix}  {timestamp:yyyy-MM-dd HH:mm:ss}  |  {triggerScene}";
             string rightText = bestSimilarity >= 0
                 ? $"相似度 {bestSimilarity:F2} < 阈值 {threshold:F2}"
                 : $"阈值 {threshold:F2}";

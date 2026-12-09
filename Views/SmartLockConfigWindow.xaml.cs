@@ -23,6 +23,9 @@ public partial class SmartLockConfigWindow : Window
         public string TriggerScene => Record.TriggerScene;
         public string ScoreSummary => Record.ScoreSummary;
         public Visibility UnreadDotVisibility => Record.IsRead ? Visibility.Collapsed : Visibility.Visible;
+        public string TagText => Record.IsPoseUnconfirmed ? "姿态未确认" : "非主人拦截";
+        public SolidColorBrush TagBg => Record.IsPoseUnconfirmed ? BadgeWarnBg : BadgeErrBg;
+        public SolidColorBrush TagFg => Record.IsPoseUnconfirmed ? BadgeWarnFg : BadgeErrFg;
     }
 
     private static readonly SolidColorBrush BadgeGrayBg = CreateFrozenBrush(241, 245, 249);
@@ -83,6 +86,7 @@ public partial class SmartLockConfigWindow : Window
     private bool _isUpdatingIntruderSelection;
     private bool _isCustomEditMode;
     private string? _currentlyPreviewedIntruderId;
+    private string? _lastCapturedPhotoPath;
     private long _lastRenderedLogVersion = -1;
     private long _lastRenderedEvidenceVersion = -1;
     private readonly CancellationTokenSource _windowCts = new();
@@ -689,6 +693,7 @@ public partial class SmartLockConfigWindow : Window
         BtnEnrollBurst.IsEnabled = !_isBusyCameraAction && modelsReady;
         BtnClearOwnerSamples.IsEnabled = !_isBusyCameraAction && sampleCount > 0;
         BtnTestCamera.IsEnabled = !_isBusyCameraAction;
+        BtnTakePhoto.IsEnabled = !_isBusyCameraAction;
     }
 
     private void ActivateRightTab(bool intruderTab, bool autoPreviewLatest)
@@ -1606,6 +1611,7 @@ public partial class SmartLockConfigWindow : Window
         _isBusyCameraAction = true;
         _currentlyPreviewedIntruderId = null;
         TxtPreviewHeader.Text = "📸 摄像头检测与主人特征录入预览";
+        TxtTestResult.ToolTip = null;
         SmartLockService.BeginInteractiveCameraOperation();
         RefreshOwnerProfileStatusUI();
 
@@ -1793,6 +1799,7 @@ public partial class SmartLockConfigWindow : Window
         _isBusyCameraAction = true;
         _currentlyPreviewedIntruderId = null;
         TxtPreviewHeader.Text = "📸 摄像头检测与主人特征录入预览";
+        TxtTestResult.ToolTip = null;
         SmartLockService.BeginInteractiveCameraOperation();
         RefreshOwnerProfileStatusUI();
 
@@ -1942,7 +1949,9 @@ public partial class SmartLockConfigWindow : Window
         var bitmap = IntruderEvidenceService.LoadBitmapForPreview(fullPath);
 
         _currentlyPreviewedIntruderId = row.Id;
-        TxtPreviewHeader.Text = "🚨 陌生人入侵抓拍证据回看";
+        TxtPreviewHeader.Text = row.Record.IsPoseUnconfirmed
+            ? "📸 姿态未确认抓拍留证回看"
+            : "🚨 陌生人入侵抓拍证据回看";
 
         if (bitmap != null)
         {
@@ -1951,8 +1960,10 @@ public partial class SmartLockConfigWindow : Window
             PreviewPlaceholder.Visibility = Visibility.Collapsed;
             BtnClearPreview.Content = "返回预览";
             BtnClearPreview.Visibility = Visibility.Visible;
-            TxtTestResult.Text = $"🚨 {row.Record.FullTimeText} · {row.Record.TriggerScene} · {row.Record.ScoreSummary}";
-            TxtTestResult.Foreground = TextErrorFg;
+            string prefixIcon = row.Record.IsPoseUnconfirmed ? "📸" : "🚨";
+            TxtTestResult.Text = $"{prefixIcon} {row.Record.FullTimeText} · {row.Record.TriggerScene} · {row.Record.ScoreSummary}";
+            TxtTestResult.Foreground = row.Record.IsPoseUnconfirmed ? BadgeWarnFg : TextErrorFg;
+            TxtTestResult.ToolTip = null;
         }
         else
         {
@@ -2054,6 +2065,138 @@ public partial class SmartLockConfigWindow : Window
         }
     }
 
+    private async void BtnTakePhoto_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusyCameraAction) return;
+        if (SmartLockService.IsOwnerVerificationPending)
+        {
+            SmartLockService.TriggerImmediateVerificationIfAlertArmed();
+            TxtTestResult.Text = "🛡️ 正在执行认主核验/警戒待验，请先完成原主人身份验证后再拍照。";
+            TxtTestResult.Foreground = BadgeWarnFg;
+            TxtTestResult.ToolTip = null;
+            return;
+        }
+
+        _isBusyCameraAction = true;
+        _currentlyPreviewedIntruderId = null;
+        _isUpdatingIntruderSelection = true;
+        try
+        {
+            IntruderListBox.SelectedItem = null;
+        }
+        finally
+        {
+            _isUpdatingIntruderSelection = false;
+        }
+
+        TxtPreviewHeader.Text = "📸 摄像头检测与主人特征录入预览";
+        SmartLockService.BeginInteractiveCameraOperation();
+        RefreshOwnerProfileStatusUI();
+
+        BtnTakePhoto.Content = "⏳ 正在拍照...";
+        TxtTestResult.Text = "正在唤醒摄像头拍摄无框原图，请保持画面稳定...";
+        TxtTestResult.Foreground = TextInfoFg;
+        TxtTestResult.ToolTip = null;
+
+        try
+        {
+            var result = await CameraFaceDetectionService.CapturePhotoAsync(
+                preferredDeviceId: SmartLockService.CameraDeviceId,
+                outputDirectory: CameraFaceDetectionService.DefaultPhotoDirectory,
+                includePreviewImage: true,
+                cancellationToken: _windowCts.Token);
+
+            if (_isClosed || result.IsCanceled) return;
+
+            if (result.PreviewImage != null)
+            {
+                ImgTestPreview.Source = result.PreviewImage;
+                ImgTestPreview.Visibility = Visibility.Visible;
+                PreviewPlaceholder.Visibility = Visibility.Collapsed;
+                BtnClearPreview.Content = "清除画面";
+                BtnClearPreview.Visibility = Visibility.Visible;
+            }
+
+            if (result.IsSuccess)
+            {
+                _lastCapturedPhotoPath = result.FilePath;
+                string obstructedNote = result.IsCameraObstructed ? " [画面极暗/镜头可能被遮挡]" : string.Empty;
+                TxtTestResult.Text = $"✅ 拍照已保存：{result.FileName} ({result.ImageWidth}x{result.ImageHeight} · {result.DeviceName} · 耗时 {result.ElapsedMilliseconds}ms){obstructedNote}";
+                TxtTestResult.Foreground = result.IsCameraObstructed ? BadgeWarnFg : BadgeOkFg;
+                TxtTestResult.ToolTip = $"保存路径：{result.FilePath}";
+
+                SmartLockService.AddHistoryLog(
+                    "手动拍照",
+                    "#DCFCE7",
+                    "#15803D",
+                    $"手动拍照已保存无框原图：{result.FileName} ({result.ImageWidth}x{result.ImageHeight}，{result.DeviceName}，耗时 {result.ElapsedMilliseconds}ms){obstructedNote}");
+            }
+            else
+            {
+                TxtTestResult.Text = $"❌ 拍照失败：{result.Message}";
+                TxtTestResult.Foreground = TextErrorFg;
+                TxtTestResult.ToolTip = null;
+
+                SmartLockService.AddHistoryLog(
+                    "拍照失败",
+                    "#FEE2E2",
+                    "#B91C1C",
+                    $"手动拍照失败：{result.Message}");
+            }
+
+            RefreshLiveStatusAndLogs();
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                TxtTestResult.Text = $"❌ 拍照异常：{ex.Message}";
+                TxtTestResult.Foreground = TextErrorFg;
+                TxtTestResult.ToolTip = null;
+            }
+        }
+        finally
+        {
+            SmartLockService.EndInteractiveCameraOperation();
+            _isBusyCameraAction = false;
+            if (!_isClosed)
+            {
+                BtnTakePhoto.Content = "📷 拍照";
+                RefreshOwnerProfileStatusUI();
+            }
+        }
+    }
+
+    private void BtnOpenPhotoDir_Click(object sender, RoutedEventArgs e)
+    {
+        if (SmartLockService.IsOwnerVerificationPending)
+        {
+            SmartLockService.AddHistoryLog("拦截绕过", "#FEE2E2", "#B91C1C", "认主核验/倒计时/警戒待验期间，已阻止打开拍照目录");
+            SmartLockService.TriggerImmediateVerificationIfAlertArmed();
+            TxtTestResult.Text = "🛡️ 正在执行认主核验/警戒待验，禁止在此期间打开拍照目录。";
+            TxtTestResult.Foreground = TextErrorFg;
+            TxtTestResult.ToolTip = null;
+            return;
+        }
+
+        string dir = CameraFaceDetectionService.DefaultPhotoDirectory;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            string explorerArgs = !string.IsNullOrWhiteSpace(_lastCapturedPhotoPath) && File.Exists(_lastCapturedPhotoPath)
+                ? $"/select,\"{_lastCapturedPhotoPath}\""
+                : $"\"{dir}\"";
+            Process.Start(new ProcessStartInfo("explorer.exe", explorerArgs)
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            ModernMessageBox.ShowWarning($"无法打开拍照目录：{ex.Message}", "提示", this);
+        }
+    }
+
     private void ResetPreviewToDefault(string statusMessage)
     {
         _currentlyPreviewedIntruderId = null;
@@ -2064,6 +2207,7 @@ public partial class SmartLockConfigWindow : Window
         BtnClearPreview.Visibility = Visibility.Collapsed;
         TxtTestResult.Text = statusMessage;
         TxtTestResult.Foreground = BadgeGrayFg;
+        TxtTestResult.ToolTip = null;
     }
 
     private void BtnClearPreview_Click(object sender, RoutedEventArgs e)
