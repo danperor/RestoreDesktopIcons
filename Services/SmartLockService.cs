@@ -197,10 +197,10 @@ public static class SmartLockService
     private const double AmbiguousOwnerPoseMinSimilarity = 0.20;
 
     /// <summary>
-    /// 判定为高置信“非主人入侵”并触发红标【陌生人拦截】与入侵抓拍留证的最高相似度上限（0.32）：
+    /// 判定为高置信“非主人入侵”并触发红标【陌生人拦截】及托盘红色入侵报警的最高相似度上限（0.32）：
     /// MobileFaceNet 特征空间中真陌生人相似度通常在 -0.05~0.25；而 [0.32, 阈值)（如阈值 0.55 时的 0.35~0.54）
-    /// 绝大多数为原主人看副屏、大角度侧脸或低头未在缓冲期内转正。
-    /// 对该区间仍严格执行系统锁屏（0 放行风险），但归类为【姿态未确认】且不写入入侵留证相册，避免本人侧脸污染留证与解锁误报警吓。
+    /// 绝大多数为原主人看副屏、大角度侧脸或夜间光线变化未在缓冲期内转正。
+    /// 对 [0.32, 阈值) 区间仍严格执行系统锁屏并保存抓拍图（场景标注为“姿态未确认 (相似度 &lt; 阈值)”供主人回看识别角度），但默认标为已读不弹出红色托盘入侵警告。
     /// </summary>
     private const double ConfirmedStrangerMaxSimilarity = 0.32;
 
@@ -209,6 +209,9 @@ public static class SmartLockService
 
     private static bool IsConfirmedStrangerSimilarity(double similarity) =>
         similarity < GetConfirmedStrangerMaxSimilarity();
+
+    private static string FormatPoseUnconfirmedScene(double similarity) =>
+        $"姿态未确认 ({similarity:F2} < {_ownerSimilarityThreshold:F2})";
 
     private enum CameraCheckKind
     {
@@ -242,6 +245,8 @@ public static class SmartLockService
     private static StrangerEvidenceFrame? _pendingCountdownStrangerEvidence;
     private static double _pendingCountdownStrangerSimilarity = -1.0;
     private static string _pendingCountdownStrangerScene = string.Empty;
+    private static StrangerEvidenceFrame? _pendingCountdownPoseEvidence;
+    private static double _pendingCountdownPoseSimilarity = -1.0;
 
     // 并发保护与陈旧结果丢弃代数
     private static long _operationGeneration;
@@ -1867,7 +1872,7 @@ public static class SmartLockService
                 }
                 else
                 {
-                    ClearPendingStrangerEvidence();
+                    EnqueuePoseUnconfirmedEvidenceIfEnabled(result);
                     _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 动键鼠姿态未确认锁屏 (相似度 {result.BestOwnerSimilarity:F2}, {result.ElapsedMilliseconds}ms)";
                     AddHistoryLog(
                         "姿态未确认",
@@ -2128,7 +2133,7 @@ public static class SmartLockService
                     }
                     else
                     {
-                        ClearPendingStrangerEvidence();
+                        EnqueuePoseUnconfirmedEvidenceIfEnabled(result);
                         _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 巡检姿态未确认锁屏 (相似度 {result.BestOwnerSimilarity:F2})";
                         AddHistoryLog(
                             "姿态未确认",
@@ -2281,7 +2286,7 @@ public static class SmartLockService
                 }
                 else
                 {
-                    ClearPendingStrangerEvidence();
+                    EnqueuePoseUnconfirmedEvidenceIfEnabled(result);
                     AddHistoryLog(
                         "姿态未确认",
                         "#FEF3C7",
@@ -2312,6 +2317,10 @@ public static class SmartLockService
             {
                 // 已过截止时间且仍未验明主人 -> 落盘暂存留证并立即锁屏
                 var flushed = FlushPendingStrangerEvidenceAndLogIfAny();
+                if (!flushed.HadPending)
+                {
+                    FlushPendingPoseUnconfirmedEvidenceIfAny(result);
+                }
                 string reason = flushed.HadPending
                     ? $"{flushed.PendingScene}复核超时，未确认为原主人 (初检相似度 {flushed.PendingSimilarity:F2})"
                     : $"{triggerSource}但倒计时结束仍未核验到原主人身份";
@@ -2337,6 +2346,10 @@ public static class SmartLockService
                 else
                 {
                     var flushed = FlushPendingStrangerEvidenceAndLogIfAny();
+                    if (!flushed.HadPending)
+                    {
+                        FlushPendingPoseUnconfirmedEvidenceIfAny();
+                    }
                     string reason = flushed.HadPending
                         ? $"{flushed.PendingScene}复核超时，未确认为原主人 (初检相似度 {flushed.PendingSimilarity:F2})"
                         : $"{triggerSource}期间核验异常且倒计时已超时";
@@ -2459,6 +2472,7 @@ public static class SmartLockService
                         (hadPendingStranger, pendingSim, pendingScene) = FlushPendingStrangerEvidenceAndLogIfAny();
                         if (!hadPendingStranger)
                         {
+                            EnqueuePoseUnconfirmedEvidenceIfEnabled(result);
                             AddHistoryLog(
                                 "姿态未确认",
                                 "#FEF3C7",
@@ -2471,6 +2485,10 @@ public static class SmartLockService
                 {
                     // 若初检抓到了非主人人脸而在毛玻璃缓冲期内对方躲开镜头，确保仍将初检留证落盘并记录拦截日志
                     (hadPendingStranger, pendingSim, pendingScene) = FlushPendingStrangerEvidenceAndLogIfAny();
+                    if (!hadPendingStranger)
+                    {
+                        FlushPendingPoseUnconfirmedEvidenceIfAny();
+                    }
                 }
 
                 _isCountingDown = false;
@@ -2511,7 +2529,11 @@ public static class SmartLockService
             AppLogger.Warn("[SmartLock] 倒计时终检异常，按既定流程执行锁屏", ex);
             if (!_isShuttingDown && myGen == _operationGeneration && _isEnabled && !_isSessionLocked && !_isSuspended)
             {
-                _ = FlushPendingStrangerEvidenceAndLogIfAny();
+                var flushed = FlushPendingStrangerEvidenceAndLogIfAny();
+                if (!flushed.HadPending)
+                {
+                    FlushPendingPoseUnconfirmedEvidenceIfAny();
+                }
                 _isCountingDown = false;
                 CloseCountdownBanner();
                 LockWorkStationNow($"空闲 {idleSeconds} 秒且未通过离席终检");
@@ -2592,6 +2614,10 @@ public static class SmartLockService
                 if (_hooks.UtcNow() >= _countdownDeadlineUtc)
                 {
                     var flushed = FlushPendingStrangerEvidenceAndLogIfAny();
+                    if (!flushed.HadPending)
+                    {
+                        FlushPendingPoseUnconfirmedEvidenceIfAny();
+                    }
                     _isCountingDown = false;
                     CloseCountdownBanner();
                     string fallbackLockReason = flushed.HadPending
@@ -2677,6 +2703,7 @@ public static class SmartLockService
                             (hadPendingStranger, pendingSim, pendingScene) = FlushPendingStrangerEvidenceAndLogIfAny();
                             if (!hadPendingStranger)
                             {
+                                EnqueuePoseUnconfirmedEvidenceIfEnabled(finalResult);
                                 AddHistoryLog(
                                     "姿态未确认",
                                     "#FEF3C7",
@@ -2688,6 +2715,10 @@ public static class SmartLockService
                     else
                     {
                         (hadPendingStranger, pendingSim, pendingScene) = FlushPendingStrangerEvidenceAndLogIfAny();
+                        if (!hadPendingStranger)
+                        {
+                            FlushPendingPoseUnconfirmedEvidenceIfAny();
+                        }
                     }
 
                     _isCountingDown = false;
@@ -2724,7 +2755,11 @@ public static class SmartLockService
             if (!_isShuttingDown && myGen == _operationGeneration && _isCountingDown && _isEnabled && !_isSessionLocked && !_isSuspended &&
                 _hooks.UtcNow() >= _countdownDeadlineUtc)
             {
-                _ = FlushPendingStrangerEvidenceAndLogIfAny();
+                var flushed = FlushPendingStrangerEvidenceAndLogIfAny();
+                if (!flushed.HadPending)
+                {
+                    FlushPendingPoseUnconfirmedEvidenceIfAny();
+                }
                 _isCountingDown = false;
                 CloseCountdownBanner();
                 LockWorkStationNow($"空闲 {initialIdleSeconds} 秒且倒计时核验超时");
@@ -3009,11 +3044,73 @@ public static class SmartLockService
             _ownerSimilarityThreshold);
     }
 
+    private static void EnqueuePoseUnconfirmedEvidenceIfEnabled(FaceDetectionResult result)
+    {
+        var ev = result.StrangerEvidence ?? _pendingCountdownPoseEvidence;
+        double sim = result.StrangerEvidence != null || _pendingCountdownPoseSimilarity < 0
+            ? result.BestOwnerSimilarity
+            : _pendingCountdownPoseSimilarity;
+        ClearPendingStrangerEvidence();
+
+        if (!_intruderCaptureEnabled ||
+            ev == null ||
+            ev.BgraPixels.Length < ev.Width * ev.Height * 4 ||
+            ev.Width <= 0 ||
+            ev.Height <= 0)
+        {
+            return;
+        }
+
+        _hooks.CaptureIntruderEvidence?.Invoke(
+            ev,
+            FormatPoseUnconfirmedScene(sim),
+            sim,
+            _ownerSimilarityThreshold);
+    }
+
+    private static void FlushPendingPoseUnconfirmedEvidenceIfAny(FaceDetectionResult? fallbackResult = null)
+    {
+        if (fallbackResult is { IsSuccess: true, IsStrangerDetected: true })
+        {
+            EnqueuePoseUnconfirmedEvidenceIfEnabled(fallbackResult);
+            return;
+        }
+
+        var ev = _pendingCountdownPoseEvidence;
+        double sim = _pendingCountdownPoseSimilarity;
+        ClearPendingStrangerEvidence();
+
+        if (!_intruderCaptureEnabled ||
+            ev == null ||
+            sim < 0 ||
+            ev.BgraPixels.Length < ev.Width * ev.Height * 4 ||
+            ev.Width <= 0 ||
+            ev.Height <= 0)
+        {
+            return;
+        }
+
+        _hooks.CaptureIntruderEvidence?.Invoke(
+            ev,
+            FormatPoseUnconfirmedScene(sim),
+            sim,
+            _ownerSimilarityThreshold);
+    }
+
     private static void RememberPendingStrangerEvidence(FaceDetectionResult result, string triggerScene)
     {
-        // 仅当相似度处于高置信非主人区间 (< Min(0.32, 阈值-0.05)) 时才暂存为入侵证据，防止本人侧脸/看副屏帧在超时后误写入入侵留证相册
+        // [0.32, 阈值) 疑似侧脸/姿态未确认区间：单独暂存抓拍帧，超时锁屏时标注为“姿态未确认 (相似度 < 阈值)”且不覆写已有的高置信陌生人证据
         if (!IsConfirmedStrangerSimilarity(result.BestOwnerSimilarity))
         {
+            if (_intruderCaptureEnabled && result.StrangerEvidence != null)
+            {
+                _pendingCountdownPoseEvidence = result.StrangerEvidence;
+                _pendingCountdownPoseSimilarity = result.BestOwnerSimilarity;
+            }
+            else if (_pendingCountdownPoseEvidence == null)
+            {
+                _pendingCountdownPoseSimilarity = result.BestOwnerSimilarity;
+            }
             return;
         }
 
@@ -3040,7 +3137,10 @@ public static class SmartLockService
         double sim = _pendingCountdownStrangerSimilarity;
         string scene = string.IsNullOrWhiteSpace(_pendingCountdownStrangerScene) ? "核验缓冲超时拦截" : _pendingCountdownStrangerScene;
         bool hadPending = sim >= 0 || ev != null;
-        ClearPendingStrangerEvidence();
+        if (hadPending)
+        {
+            ClearPendingStrangerEvidence();
+        }
 
         if (hadPending)
         {
@@ -3072,6 +3172,8 @@ public static class SmartLockService
         _pendingCountdownStrangerEvidence = null;
         _pendingCountdownStrangerSimilarity = -1.0;
         _pendingCountdownStrangerScene = string.Empty;
+        _pendingCountdownPoseEvidence = null;
+        _pendingCountdownPoseSimilarity = -1.0;
     }
 
     private static void CancelCountdown(string reason, bool logCancel)

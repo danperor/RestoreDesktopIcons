@@ -118,6 +118,28 @@ public sealed class OwnerEnrollmentResult
     public BitmapSource? AnnotatedPreview { get; init; }
 }
 
+/// <summary>
+/// 手动拍照（无识别框原图）单次拍摄结果
+/// </summary>
+public sealed class CameraPhotoCaptureResult
+{
+    public bool IsSuccess { get; init; }
+    public bool IsCanceled { get; init; }
+    public bool IsCameraObstructed { get; init; }
+    public bool IsCameraHardwareMissing { get; init; }
+    public bool IsCameraBusy { get; init; }
+    public string FilePath { get; init; } = string.Empty;
+    public string FileName { get; init; } = string.Empty;
+    public string DirectoryPath { get; init; } = string.Empty;
+    public int ImageWidth { get; init; }
+    public int ImageHeight { get; init; }
+    public int AverageLuminance { get; init; } = -1;
+    public long ElapsedMilliseconds { get; init; }
+    public string DeviceName { get; init; } = string.Empty;
+    public string Message { get; init; } = string.Empty;
+    public BitmapSource? PreviewImage { get; init; }
+}
+
 #pragma warning disable CA1416
 
 /// <summary>
@@ -180,6 +202,19 @@ public static class CameraFaceDetectionService
     private const long MinWarmupWindowMsForEnroll = 380;
 
     /// <summary>
+    /// 手动拍照前等待自动曝光与白平衡稳定的最小帧数与时间窗口
+    /// </summary>
+    private const int MinWarmupFramesForPhoto = 4;
+    private const long MinWarmupWindowMsForPhoto = 450;
+
+    /// <summary>
+    /// 手动拍照默认存储目录（程序目录下的 camera_photos 文件夹）
+    /// </summary>
+    public static string DefaultPhotoDirectory { get; } = Path.Combine(
+        AppDomain.CurrentDomain.BaseDirectory,
+        "camera_photos");
+
+    /// <summary>
     /// 判定为“坐在电脑前（近距离）”的最小人脸宽度占比（相对图像宽度）：
     /// 6.5% 对应 75° FOV 笔记本摄像头约 1.8 米以内（1280px 宽时约 83px），可覆盖正常办公与靠椅背观影，同时过滤 2.5 米外走动/落座的背景路人。
     /// </summary>
@@ -199,6 +234,12 @@ public static class CameraFaceDetectionService
         public int ImageHeight { get; init; }
         public IReadOnlyList<VerifiedFaceInfo> NearFaces { get; init; } = [];
         public IReadOnlyList<FaceBoxRect> FarFaceBoxes { get; init; } = [];
+    }
+
+    private sealed class RawPhotoCaptureOutput
+    {
+        public required CameraPhotoCaptureResult Result { get; init; }
+        public byte[]? PreviewBgraPixels { get; init; }
     }
 
     /// <summary>
@@ -473,6 +514,113 @@ public static class CameraFaceDetectionService
                 DeviceName = rawOutput.Result.DeviceName,
                 Message = rawOutput.Result.Message,
                 AnnotatedPreview = annotated
+            };
+        }
+
+        return rawOutput.Result;
+    }
+
+    /// <summary>
+    /// 唤醒摄像头拍摄一张曝光稳定的无识别框原图并保存至本地目录（默认程序目录下的 camera_photos 文件夹）。
+    /// 不执行人脸检测，不在预览图和保存文件中绘制任何识别框或标注。
+    /// </summary>
+    public static async Task<CameraPhotoCaptureResult> CapturePhotoAsync(
+        string? preferredDeviceId = null,
+        string? outputDirectory = null,
+        bool includePreviewImage = true,
+        CancellationToken cancellationToken = default)
+    {
+        string targetDir = string.IsNullOrWhiteSpace(outputDirectory)
+            ? DefaultPhotoDirectory
+            : outputDirectory;
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new CameraPhotoCaptureResult
+            {
+                IsSuccess = false,
+                IsCanceled = true,
+                DirectoryPath = targetDir,
+                Message = "拍照已取消。"
+            };
+        }
+
+        // 独立链接令牌：若外层硬超时触发，立刻取消后台采集与落盘，避免超时后后台静默写入多余照片
+        var outerTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var captureTask = Task.Run(
+            () => CapturePhotoCoreAsync(preferredDeviceId, targetDir, includePreviewImage, outerTimeoutCts.Token),
+            CancellationToken.None);
+
+        RawPhotoCaptureOutput rawOutput;
+        try
+        {
+            rawOutput = await captureTask.WaitAsync(
+                TimeSpan.FromSeconds(CameraOperationOuterTimeoutSeconds),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            try { outerTimeoutCts.Cancel(); } catch { }
+            AppLogger.Warn($"[SmartLock] 手动拍照超过 {CameraOperationOuterTimeoutSeconds}s 未响应");
+            _ = captureTask.ContinueWith(
+                task =>
+                {
+                    if (task.IsFaulted)
+                    {
+                        AppLogger.Debug($"[SmartLock] 超时拍照任务后续异常结束: {task.Exception?.GetBaseException()?.Message}");
+                    }
+                    outerTimeoutCts.Dispose();
+                },
+                TaskScheduler.Default);
+            return new CameraPhotoCaptureResult
+            {
+                IsSuccess = false,
+                DirectoryPath = targetDir,
+                Message = "摄像头原生调用超过安全等待时间，拍照未完成。"
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            try { outerTimeoutCts.Cancel(); } catch { }
+            _ = captureTask.ContinueWith(_ => outerTimeoutCts.Dispose(), TaskScheduler.Default);
+            return new CameraPhotoCaptureResult
+            {
+                IsSuccess = false,
+                IsCanceled = true,
+                DirectoryPath = targetDir,
+                Message = "拍照已取消。"
+            };
+        }
+
+        outerTimeoutCts.Dispose();
+
+        if (includePreviewImage &&
+            rawOutput.PreviewBgraPixels != null &&
+            rawOutput.Result.ImageWidth > 0 &&
+            rawOutput.Result.ImageHeight > 0)
+        {
+            BitmapSource? cleanPreview = CreateCleanBitmapSource(
+                rawOutput.PreviewBgraPixels,
+                rawOutput.Result.ImageWidth,
+                rawOutput.Result.ImageHeight);
+
+            return new CameraPhotoCaptureResult
+            {
+                IsSuccess = rawOutput.Result.IsSuccess,
+                IsCanceled = rawOutput.Result.IsCanceled,
+                IsCameraObstructed = rawOutput.Result.IsCameraObstructed,
+                IsCameraHardwareMissing = rawOutput.Result.IsCameraHardwareMissing,
+                IsCameraBusy = rawOutput.Result.IsCameraBusy,
+                FilePath = rawOutput.Result.FilePath,
+                FileName = rawOutput.Result.FileName,
+                DirectoryPath = rawOutput.Result.DirectoryPath,
+                ImageWidth = rawOutput.Result.ImageWidth,
+                ImageHeight = rawOutput.Result.ImageHeight,
+                AverageLuminance = rawOutput.Result.AverageLuminance,
+                ElapsedMilliseconds = rawOutput.Result.ElapsedMilliseconds,
+                DeviceName = rawOutput.Result.DeviceName,
+                Message = rawOutput.Result.Message,
+                PreviewImage = cleanPreview
             };
         }
 
@@ -2232,6 +2380,579 @@ public static class CameraFaceDetectionService
         }
     }
 
+    private static async Task<RawPhotoCaptureOutput> CapturePhotoCoreAsync(
+        string? preferredDeviceId,
+        string outputDirectory,
+        bool includePreviewImage,
+        CancellationToken cancellationToken)
+    {
+        var sw = Stopwatch.StartNew();
+
+        try
+        {
+            if (!await _cameraLock.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
+            {
+                return new RawPhotoCaptureOutput
+                {
+                    Result = new CameraPhotoCaptureResult
+                    {
+                        IsSuccess = false,
+                        DirectoryPath = outputDirectory,
+                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                        Message = "摄像头正在执行其他检测任务，请稍候再试。"
+                    }
+                };
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return new RawPhotoCaptureOutput
+            {
+                Result = new CameraPhotoCaptureResult
+                {
+                    IsSuccess = false,
+                    IsCanceled = true,
+                    DirectoryPath = outputDirectory,
+                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                    Message = "拍照已取消。"
+                }
+            };
+        }
+
+        using var hardTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        hardTimeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
+        CancellationToken token = hardTimeoutCts.Token;
+
+        MediaCapture? mediaCapture = null;
+        SoftwareBitmap? latestWarmupBitmap = null;
+        string deviceName = "默认摄像头";
+        bool isSharedReadOnly = false;
+        string? proactiveSharedAppKey = null;
+        long proactiveSharedStartTime = 0;
+
+        try
+        {
+            byte[]? capturedBgra = null;
+            int imgWidth = 0;
+            int imgHeight = 0;
+            int distinctFrames = 0;
+
+            for (int openAttempt = 0; openAttempt < 2; openAttempt++)
+            {
+                bool forceExclusive = openAttempt > 0;
+                (bool initOk, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
+                try
+                {
+                    openRes = await OpenMediaCaptureAsync(preferredDeviceId, forceExclusive, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (UnauthorizedAccessException) { throw; }
+                catch when (forceExclusive && !string.IsNullOrEmpty(proactiveSharedAppKey))
+                {
+                    sw.Stop();
+                    return new RawPhotoCaptureOutput
+                    {
+                        Result = new CameraPhotoCaptureResult
+                        {
+                            IsSuccess = false,
+                            IsCameraBusy = true,
+                            DirectoryPath = outputDirectory,
+                            ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                            DeviceName = deviceName,
+                            Message = $"摄像头正被其他应用 ({Path.GetFileName(proactiveSharedAppKey)}) 独占占用，请稍后再试。"
+                        }
+                    };
+                }
+
+                if (!openRes.initOk || openRes.captureObj == null)
+                {
+                    if (openAttempt == 0 || openRes.hardwareMissing)
+                    {
+                        sw.Stop();
+                        return new RawPhotoCaptureOutput
+                        {
+                            Result = new CameraPhotoCaptureResult
+                            {
+                                IsSuccess = false,
+                                IsCameraHardwareMissing = openRes.hardwareMissing,
+                                DirectoryPath = outputDirectory,
+                                ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                                DeviceName = openRes.openedDeviceName,
+                                Message = openRes.initError
+                            }
+                        };
+                    }
+                    break;
+                }
+
+                if (mediaCapture != null)
+                {
+                    try { mediaCapture.Dispose(); } catch { }
+                }
+                mediaCapture = openRes.captureObj;
+                deviceName = openRes.openedDeviceName;
+                isSharedReadOnly = openRes.openedSharedReadOnly;
+                if (openRes.proactiveSharedReadOnly)
+                {
+                    proactiveSharedAppKey = openRes.openedAppKey;
+                    proactiveSharedStartTime = openRes.openedStartTime;
+                }
+                long firstFrameTimeout = openRes.proactiveSharedReadOnly ? SharedReadOnlyFirstFrameTimeoutMs : FirstFrameTimeoutMs;
+
+                var colorSource = mediaCapture.FrameSources.Values
+                    .Where(s => s.Info.SourceKind == MediaFrameSourceKind.Color && s.SupportedFormats.Count > 0)
+                    .OrderByDescending(s => s.Info.MediaStreamType == MediaStreamType.VideoPreview)
+                    .FirstOrDefault()
+                    ?? mediaCapture.FrameSources.Values.FirstOrDefault(s => s.SupportedFormats.Count > 0);
+
+                if (colorSource != null)
+                {
+                    if (!isSharedReadOnly)
+                    {
+                        // 拍照优先选择 1080p/720p 高清格式（避免沿用检测流停留在 640x480）
+                        var preferredPhotoFormat = SelectPreferredPhotoFormat(colorSource.SupportedFormats);
+                        if (preferredPhotoFormat != null && !ReferenceEquals(preferredPhotoFormat, colorSource.CurrentFormat))
+                        {
+                            try { await colorSource.SetFormatAsync(preferredPhotoFormat).AsTask(token).ConfigureAwait(false); } catch { }
+                        }
+                    }
+
+                    MediaFrameReader? frameReader = null;
+                    bool usedNativeFallback = false;
+                    try
+                    {
+                        try
+                        {
+                            frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource, MediaEncodingSubtypes.Bgra8).AsTask(token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch
+                        {
+                            usedNativeFallback = true;
+                            frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource).AsTask(token).ConfigureAwait(false);
+                        }
+
+                        var startStatus = await frameReader.StartAsync().AsTask(token).ConfigureAwait(false);
+                        if (startStatus != MediaFrameReaderStartStatus.Success && !usedNativeFallback)
+                        {
+                            frameReader.Dispose();
+                            frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource).AsTask(token).ConfigureAwait(false);
+                            startStatus = await frameReader.StartAsync().AsTask(token).ConfigureAwait(false);
+                        }
+
+                        if (startStatus == MediaFrameReaderStartStatus.Success)
+                        {
+                            try
+                            {
+                                var loopWatch = Stopwatch.StartNew();
+                                long? firstFrameAtMs = null;
+                                TimeSpan? lastTs = null;
+
+                                while (true)
+                                {
+                                    long elapsed = loopWatch.ElapsedMilliseconds;
+                                    if (firstFrameAtMs == null ? elapsed > firstFrameTimeout : elapsed - firstFrameAtMs.Value > 1400)
+                                    {
+                                        break;
+                                    }
+
+                                    token.ThrowIfCancellationRequested();
+
+                                    using var frameRef = frameReader.TryAcquireLatestFrame();
+                                    if (frameRef == null)
+                                    {
+                                        await Task.Delay(45, token).ConfigureAwait(false);
+                                        continue;
+                                    }
+
+                                    var ts = frameRef.SystemRelativeTime;
+                                    if (ts.HasValue && lastTs.HasValue && ts.Value == lastTs.Value)
+                                    {
+                                        await Task.Delay(40, token).ConfigureAwait(false);
+                                        continue;
+                                    }
+
+                                    SoftwareBitmap? rawBitmap = frameRef.VideoMediaFrame?.SoftwareBitmap;
+                                    bool ownsRaw = false;
+                                    if (rawBitmap == null && frameRef.VideoMediaFrame?.Direct3DSurface != null)
+                                    {
+                                        rawBitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(frameRef.VideoMediaFrame.Direct3DSurface).AsTask(token).ConfigureAwait(false);
+                                        ownsRaw = true;
+                                    }
+
+                                    if (rawBitmap == null || rawBitmap.PixelWidth <= 0 || rawBitmap.PixelHeight <= 0)
+                                    {
+                                        if (ownsRaw) rawBitmap?.Dispose();
+                                        await Task.Delay(40, token).ConfigureAwait(false);
+                                        continue;
+                                    }
+
+                                    try
+                                    {
+                                        lastTs = ts;
+                                        firstFrameAtMs ??= loopWatch.ElapsedMilliseconds;
+                                        distinctFrames++;
+                                        imgWidth = rawBitmap.PixelWidth;
+                                        imgHeight = rawBitmap.PixelHeight;
+
+                                        long sinceFirst = loopWatch.ElapsedMilliseconds - firstFrameAtMs.Value;
+                                        if (distinctFrames >= MinWarmupFramesForPhoto && sinceFirst >= MinWarmupWindowMsForPhoto)
+                                        {
+                                            // 仅在最终收敛帧一次性提取 BGRA 字节，避免预热帧重复分配 LOH 大数组
+                                            capturedBgra = ExtractBgra32Pixels(rawBitmap);
+                                            latestWarmupBitmap?.Dispose();
+                                            latestWarmupBitmap = null;
+                                            break;
+                                        }
+
+                                        // 预热尚未完成时仅保留最新原生帧引用，防止窗口超时前提前退循环丢帧
+                                        var nextCopy = SoftwareBitmap.Copy(rawBitmap);
+                                        latestWarmupBitmap?.Dispose();
+                                        latestWarmupBitmap = nextCopy;
+                                    }
+                                    finally
+                                    {
+                                        if (ownsRaw) rawBitmap.Dispose();
+                                    }
+
+                                    await Task.Delay(90, token).ConfigureAwait(false);
+                                }
+
+                                if (capturedBgra == null && latestWarmupBitmap != null)
+                                {
+                                    imgWidth = latestWarmupBitmap.PixelWidth;
+                                    imgHeight = latestWarmupBitmap.PixelHeight;
+                                    capturedBgra = ExtractBgra32Pixels(latestWarmupBitmap);
+                                    latestWarmupBitmap.Dispose();
+                                    latestWarmupBitmap = null;
+                                }
+                            }
+                            finally
+                            {
+                                try { await frameReader.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        frameReader?.Dispose();
+                    }
+                }
+
+                if (openRes.proactiveSharedReadOnly && capturedBgra == null && openAttempt == 0)
+                {
+                    AppLogger.Debug("[SmartLock] 手动拍照主动 SharedReadOnly 未收到视频帧，自动回退 ExclusiveControl 重试");
+                    distinctFrames = 0;
+                    imgWidth = 0;
+                    imgHeight = 0;
+                    latestWarmupBitmap?.Dispose();
+                    latestWarmupBitmap = null;
+                    try { mediaCapture.Dispose(); } catch { }
+                    mediaCapture = null;
+                    continue;
+                }
+
+                if (openAttempt == 1 && capturedBgra != null && !string.IsNullOrEmpty(proactiveSharedAppKey) && proactiveSharedStartTime > 0)
+                {
+                    MarkWebcamEntryAsStale(proactiveSharedAppKey, proactiveSharedStartTime);
+                }
+
+                break;
+            }
+
+            if (capturedBgra == null && !isSharedReadOnly && mediaCapture != null)
+            {
+                try
+                {
+                    using var stream = new InMemoryRandomAccessStream();
+                    await mediaCapture.CapturePhotoToStreamAsync(ImageEncodingProperties.CreateJpeg(), stream).AsTask(token).ConfigureAwait(false);
+                    stream.Seek(0);
+                    var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream).AsTask(token).ConfigureAwait(false);
+                    using var rawBitmap = await decoder.GetSoftwareBitmapAsync().AsTask(token).ConfigureAwait(false);
+                    imgWidth = rawBitmap.PixelWidth;
+                    imgHeight = rawBitmap.PixelHeight;
+                    capturedBgra = ExtractBgra32Pixels(rawBitmap);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn($"[SmartLock] 手动拍照 JPEG 兜底失败 (HRESULT=0x{ex.HResult:X8}, 设备={deviceName})", ex);
+                }
+            }
+
+            // 采帧完毕立刻释放摄像头硬件并熄灭指示灯，避免拖到 JPEG 编码落盘完成后才释放
+            if (mediaCapture != null)
+            {
+                try { mediaCapture.Dispose(); } catch { }
+                mediaCapture = null;
+            }
+
+            if (capturedBgra == null || imgWidth <= 0 || imgHeight <= 0)
+            {
+                sw.Stop();
+                bool knownExternalOccupancy = isSharedReadOnly && !string.IsNullOrEmpty(proactiveSharedAppKey);
+                string occupancyNote = knownExternalOccupancy
+                    ? $"摄像头正被其他应用 ({Path.GetFileName(proactiveSharedAppKey)}) 使用，"
+                    : string.Empty;
+                return new RawPhotoCaptureOutput
+                {
+                    Result = new CameraPhotoCaptureResult
+                    {
+                        IsSuccess = false,
+                        IsCameraBusy = knownExternalOccupancy,
+                        DirectoryPath = outputDirectory,
+                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                        DeviceName = deviceName,
+                        Message = $"{occupancyNote}摄像头未能采集到有效图像，请检查隐私挡板或摄像头占用情况。"
+                    }
+                };
+            }
+
+            // 落盘前再检查取消状态，防止窗口关闭或外层超时后静默写入多余照片
+            token.ThrowIfCancellationRequested();
+
+            AnalyzeBgraBrightness(capturedBgra, imgWidth, imgHeight, out int avgLum, out int spread);
+            bool isObstructed = avgLum >= 0 && avgLum <= 4 && spread >= 0 && spread <= 6;
+
+            // 磁盘保存单独捕获异常，避免目录无写入权限 (UnauthorizedAccessException) 被误报为摄像头权限拒绝
+            string savedFilePath;
+            try
+            {
+                savedFilePath = SaveCleanPhotoJpeg(capturedBgra, imgWidth, imgHeight, outputDirectory);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                sw.Stop();
+                AppLogger.Warn($"[SmartLock] 保存照片失败（目标目录无写入权限: {outputDirectory}）", ex);
+                return new RawPhotoCaptureOutput
+                {
+                    Result = new CameraPhotoCaptureResult
+                    {
+                        IsSuccess = false,
+                        DirectoryPath = outputDirectory,
+                        ImageWidth = imgWidth,
+                        ImageHeight = imgHeight,
+                        AverageLuminance = avgLum,
+                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                        DeviceName = deviceName,
+                        Message = $"无法将照片保存到目录（无写入权限）：{outputDirectory}"
+                    }
+                };
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                AppLogger.Warn($"[SmartLock] 保存照片到磁盘失败 ({outputDirectory})", ex);
+                return new RawPhotoCaptureOutput
+                {
+                    Result = new CameraPhotoCaptureResult
+                    {
+                        IsSuccess = false,
+                        DirectoryPath = outputDirectory,
+                        ImageWidth = imgWidth,
+                        ImageHeight = imgHeight,
+                        AverageLuminance = avgLum,
+                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                        DeviceName = deviceName,
+                        Message = $"保存照片文件失败：{ex.Message}"
+                    }
+                };
+            }
+
+            string savedFileName = Path.GetFileName(savedFilePath);
+            sw.Stop();
+
+            AppLogger.Info($"[SmartLock] 手动拍照已保存无框原图: {savedFilePath} ({imgWidth}x{imgHeight}, 设备={deviceName}, 耗时={sw.ElapsedMilliseconds}ms)");
+
+            return new RawPhotoCaptureOutput
+            {
+                PreviewBgraPixels = includePreviewImage ? capturedBgra : null,
+                Result = new CameraPhotoCaptureResult
+                {
+                    IsSuccess = true,
+                    IsCameraObstructed = isObstructed,
+                    FilePath = savedFilePath,
+                    FileName = savedFileName,
+                    DirectoryPath = outputDirectory,
+                    ImageWidth = imgWidth,
+                    ImageHeight = imgHeight,
+                    AverageLuminance = avgLum,
+                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                    DeviceName = deviceName,
+                    Message = $"拍照成功，已保存至 {savedFilePath}"
+                }
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            sw.Stop();
+            bool timedOut = !cancellationToken.IsCancellationRequested && hardTimeoutCts.IsCancellationRequested;
+            return new RawPhotoCaptureOutput
+            {
+                Result = new CameraPhotoCaptureResult
+                {
+                    IsSuccess = false,
+                    IsCanceled = !timedOut,
+                    DirectoryPath = outputDirectory,
+                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                    DeviceName = deviceName,
+                    Message = timedOut ? "摄像头采集超时，请重试。" : "拍照已取消。"
+                }
+            };
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            sw.Stop();
+            AppLogger.Warn("[SmartLock] 拍照时摄像头权限被拒绝", ex);
+            return new RawPhotoCaptureOutput
+            {
+                Result = new CameraPhotoCaptureResult
+                {
+                    IsSuccess = false,
+                    DirectoryPath = outputDirectory,
+                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                    DeviceName = deviceName,
+                    Message = "摄像头权限被拒绝：请在 Windows 设置 → 隐私和安全性 → 摄像头 中允许桌面应用访问摄像头。"
+                }
+            };
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            AppLogger.Warn($"[SmartLock] 手动拍照异常 (设备={deviceName})", ex);
+            return new RawPhotoCaptureOutput
+            {
+                Result = new CameraPhotoCaptureResult
+                {
+                    IsSuccess = false,
+                    DirectoryPath = outputDirectory,
+                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                    DeviceName = deviceName,
+                    Message = $"拍照失败: {ex.Message}"
+                }
+            };
+        }
+        finally
+        {
+            latestWarmupBitmap?.Dispose();
+            if (mediaCapture != null)
+            {
+                try { mediaCapture.Dispose(); } catch { }
+            }
+            _cameraLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// 将原始 BGRA32 帧直接原子落盘为高质量无框 JPEG 照片（不绘制任何人脸框、关键点或水印）。
+    /// </summary>
+    internal static string SaveCleanPhotoJpeg(
+        byte[] bgraPixels,
+        int width,
+        int height,
+        string outputDirectory,
+        DateTime? timestamp = null)
+    {
+        if (bgraPixels == null || width <= 0 || height <= 0 || bgraPixels.Length < width * height * 4)
+        {
+            throw new ArgumentException("无效的图像像素数据或分辨率。");
+        }
+
+        Directory.CreateDirectory(outputDirectory);
+
+        DateTime now = timestamp ?? DateTime.Now;
+        string baseName = $"photo_{now:yyyyMMdd_HHmmss}";
+        string fullPath = Path.Combine(outputDirectory, baseName + ".jpg");
+        if (File.Exists(fullPath))
+        {
+            fullPath = Path.Combine(outputDirectory, $"{baseName}_{now:fff}.jpg");
+            int suffix = 1;
+            while (File.Exists(fullPath))
+            {
+                fullPath = Path.Combine(outputDirectory, $"{baseName}_{now:fff}_{suffix++}.jpg");
+            }
+        }
+
+        string tempPath = fullPath + ".tmp";
+        try
+        {
+            using var bitmap = new System.Drawing.Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            var rect = new System.Drawing.Rectangle(0, 0, width, height);
+            var bmpData = bitmap.LockBits(rect, System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            try
+            {
+                int srcStride = width * 4;
+                if (bmpData.Stride == srcStride)
+                {
+                    System.Runtime.InteropServices.Marshal.Copy(bgraPixels, 0, bmpData.Scan0, srcStride * height);
+                }
+                else
+                {
+                    for (int y = 0; y < height; y++)
+                    {
+                        System.Runtime.InteropServices.Marshal.Copy(bgraPixels, y * srcStride, bmpData.Scan0 + y * bmpData.Stride, srcStride);
+                    }
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(bmpData);
+            }
+
+            var jpegCodec = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()
+                .FirstOrDefault(c => c.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid);
+
+            if (jpegCodec == null)
+            {
+                bitmap.Save(tempPath, System.Drawing.Imaging.ImageFormat.Jpeg);
+            }
+            else
+            {
+                using var encParams = new System.Drawing.Imaging.EncoderParameters(1);
+                encParams.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                bitmap.Save(tempPath, jpegCodec, encParams);
+            }
+
+            File.Move(tempPath, fullPath, overwrite: false);
+            return fullPath;
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+            catch { }
+            throw;
+        }
+    }
+
+    private static BitmapSource? CreateCleanBitmapSource(byte[] bgraPixels, int width, int height)
+    {
+        try
+        {
+            var rawSource = BitmapSource.Create(
+                width,
+                height,
+                96,
+                96,
+                PixelFormats.Bgra32,
+                null,
+                bgraPixels,
+                width * 4);
+            rawSource.Freeze();
+            return rawSource;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("[SmartLock] 生成拍照无框预览图失败", ex);
+            return null;
+        }
+    }
+
     private static void MarkWebcamEntryAsStale(string appKey, long startFileTime)
     {
         lock (_staleWebcamEntryLock)
@@ -2661,6 +3382,52 @@ public static class CameraFaceDetectionService
             .ThenByDescending(f => GetFps(f) >= 24 ? 2 : (GetFps(f) >= 15 ? 1 : 0))
             .ThenBy(f => Math.Abs((int)f.VideoFormat.Width - 960))
             .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// 为手动拍照优选高清视频流格式（最高支持 1920x1080，兼容 USB 2.0 摄像头常见的 MJPG 1080p 与 NV12/YUY2/BGRA8）。
+    /// </summary>
+    private static MediaFrameFormat? SelectPreferredPhotoFormat(IReadOnlyList<MediaFrameFormat> formats)
+    {
+        if (formats == null || formats.Count == 0) return null;
+
+        static double GetFps(MediaFrameFormat f) =>
+            f.FrameRate.Denominator > 0 ? (double)f.FrameRate.Numerator / f.FrameRate.Denominator : 0;
+
+        static bool IsPhotoFriendlySubtype(string? subtype) =>
+            IsCpuFriendlySubtype(subtype) ||
+            string.Equals(subtype, MediaEncodingSubtypes.Mjpg, StringComparison.OrdinalIgnoreCase);
+
+        static int GetPhotoSubtypePriority(string? subtype) =>
+            subtype == MediaEncodingSubtypes.Nv12 ? 0 :
+            subtype == MediaEncodingSubtypes.Yuy2 ? 1 :
+            subtype == MediaEncodingSubtypes.Bgra8 ? 2 :
+            string.Equals(subtype, MediaEncodingSubtypes.Mjpg, StringComparison.OrdinalIgnoreCase) ? 3 : 10;
+
+        var fullHdOrHd = formats
+            .Where(f => f.VideoFormat != null &&
+                        IsPhotoFriendlySubtype(f.Subtype) &&
+                        f.VideoFormat.Width >= 1280 &&
+                        f.VideoFormat.Width <= 1920 &&
+                        GetFps(f) >= 10)
+            .OrderByDescending(f => (long)f.VideoFormat.Width * f.VideoFormat.Height)
+            .ThenBy(f => GetPhotoSubtypePriority(f.Subtype))
+            .ThenByDescending(GetFps)
+            .FirstOrDefault();
+        if (fullHdOrHd != null) return fullHdOrHd;
+
+        var mediumOrHigher = formats
+            .Where(f => f.VideoFormat != null &&
+                        IsPhotoFriendlySubtype(f.Subtype) &&
+                        f.VideoFormat.Width >= 640 &&
+                        f.VideoFormat.Width <= 1920)
+            .OrderByDescending(f => (long)f.VideoFormat.Width * f.VideoFormat.Height)
+            .ThenBy(f => GetPhotoSubtypePriority(f.Subtype))
+            .ThenByDescending(GetFps)
+            .FirstOrDefault();
+        if (mediumOrHigher != null) return mediumOrHigher;
+
+        return SelectPreferredFormat(formats);
     }
 
     private static void AnalyzeBgraBrightness(byte[] bgraPixels, int width, int height, out int avgLuminance, out int luminanceSpread)

@@ -709,6 +709,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
                     <DockPanel Grid.Row="0" LastChildFill="False" Margin="0,0,0,7">
@@ -735,15 +736,15 @@
                             <StackPanel x:Name="PreviewPlaceholder"
                                         VerticalAlignment="Center"
                                         HorizontalAlignment="Center"
-                                        Margin="18">
-                                <TextBlock Text="📷" FontSize="26" HorizontalAlignment="Center" Margin="0,0,0,6"/>
+                                        Margin="14">
+                                <TextBlock Text="📷" FontSize="22" HorizontalAlignment="Center" Margin="0,0,0,5"/>
                                 <TextBlock Text="平时摄像头完全关闭，不亮指示灯"
                                            FontSize="12.5"
                                            FontWeight="SemiBold"
                                            Foreground="#E2E8F0"
                                            HorizontalAlignment="Center"
                                            Margin="0,0,0,4"/>
-                                <TextBlock Text="点击【⚡ 连拍 3 张录入】登记主人特征（本地 DPAPI 加密，不存照片）；点击【📸 立即测试识别】可查看绿框主人 / 红框非主人及实时相似度；在右侧点击入侵留证可在此回看大图。"
+                                <TextBlock Text="点击【⚡ 连拍 3 张录入】登记主人特征；点击【📸 立即测试识别】可查看识别框与相似度；点击下方【📷 拍照】可拍摄无识别框原图并保存到程序目录。"
                                            FontSize="11.5"
                                            Foreground="#94A3B8"
                                            TextAlignment="Center"
@@ -753,7 +754,36 @@
                         </Grid>
                     </Border>
 
-                    <Border Grid.Row="2" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="10,5.5" Margin="0,7,0,0">
+                    <!-- 摄像头拍照与打开拍照目录操作栏 -->
+                    <DockPanel Grid.Row="2" LastChildFill="True" Margin="0,7,0,0">
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                            <Button x:Name="BtnTakePhoto"
+                                    Content="📷 拍照"
+                                    Style="{StaticResource PrimaryButtonStyle}"
+                                    Padding="11,4"
+                                    FontSize="12"
+                                    Margin="0,0,6,0"
+                                    Click="BtnTakePhoto_Click"
+                                    ToolTip="唤醒当前摄像头拍摄一张无识别框原图，自动保存至程序目录下的 camera_photos 文件夹并在上方预览"/>
+                            <Button x:Name="BtnOpenPhotoDir"
+                                    Content="📂 打开拍照目录"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Padding="10,4"
+                                    FontSize="12"
+                                    Click="BtnOpenPhotoDir_Click"
+                                    ToolTip="在资源管理器中打开照片保存目录（程序目录\camera_photos）"/>
+                        </StackPanel>
+
+                        <TextBlock Text="无框原图 · 存至程序目录"
+                                   FontSize="10.5"
+                                   Foreground="#94A3B8"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center"
+                                   Margin="8,0,0,0"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+
+                    <Border Grid.Row="3" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="10,5.5" Margin="0,6,0,0">
                         <TextBlock x:Name="TxtTestResult"
                                    Text="等待操作：建议先录入 3 张主人样本，再点击【立即测试识别】验证相似度得分"
                                    FontSize="11.5"
@@ -913,8 +943,8 @@
                                                                      VerticalAlignment="Center"
                                                                      Visibility="{Binding UnreadDotVisibility}"/>
                                                             <TextBlock Text="{Binding TimeText}" FontSize="11" Foreground="#64748B" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                                            <Border Background="#FEE2E2" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
-                                                                <TextBlock Text="非主人拦截" FontSize="10.5" FontWeight="SemiBold" Foreground="#B91C1C"/>
+                                                            <Border Background="{Binding TagBg}" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding TagText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{Binding TagFg}"/>
                                                             </Border>
                                                             <TextBlock Text="{Binding TriggerScene}" FontSize="11" Foreground="#334155" VerticalAlignment="Center" Margin="6,0,0,0" TextTrimming="CharacterEllipsis"/>
                                                         </StackPanel>

@@ -290,7 +290,8 @@ internal static class SmartLockStateMachineTests
             ("T23_摄像头普通故障_持续异常进入倒计时并到期安全锁屏", T23_CameraFailureSafety_PersistentFailureLocksAsync),
             ("T24_摄像头普通故障_零倒计时立即锁屏与短暂故障恢复", T24_CameraFailureSafety_ZeroCountdownAndRecoveryAsync),
             ("T25_摄像头确认外部占用_保持退避复检且不误锁", T25_CameraFailureSafety_KnownBusyRetriesWithoutLockAsync),
-            ("T26_定时巡检未预期异常_限时截止锁屏与零倒计时立即锁屏", T26_UnexpectedCameraException_SafetyDeadlineAsync)
+            ("T26_定时巡检未预期异常_限时截止锁屏与零倒计时立即锁屏", T26_UnexpectedCameraException_SafetyDeadlineAsync),
+            ("T27_手动拍照无框原图落盘_自动建目录_防重名覆盖与无标注像素校验", T27_ManualCleanPhotoSave_NoFaceBoxesAndUniqueFileNamesAsync)
         };
 
         int passed = 0;
@@ -1412,15 +1413,15 @@ internal static class SmartLockStateMachineTests
 
     private static async Task T22_SidePoseVsTrueStranger_NoFalseIntruderAlbum_MultiFaceWakeTrustAsync()
     {
-        // A. 复现 11-24 09:13 / 11-23 23:00 真实日志：本人看副屏/侧脸（初检 0.50 -> 5s 结束 0.39，阈值 0.55）
-        //    必须严格执行安全锁屏，但归类为【姿态未确认】，绝不打红标【陌生人拦截】且绝不污染入侵抓拍相册！
+        // A. 复现 11-26 21:07 真实日志：本人看副屏/侧脸（初检 0.46 -> 5s 结束 0.50，阈值 0.55）
+        //    必须严格执行安全锁屏，归类为【姿态未确认】（不打红标【陌生人拦截】），且保存场景为 "姿态未确认 (0.50 < 0.55)" 的抓拍图供回看角度！
         var hSidePose = new FakeSmartLockHarness
         {
-            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.50, withEvidence: true)),
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.46, withEvidence: true)),
             OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
             {
                 CompletedByDeadline = true,
-                FinalResult = MakeStrangerResult(sim: 0.39, withEvidence: true)
+                FinalResult = MakeStrangerResult(sim: 0.50, withEvidence: true)
             })
         };
         var settings55 = CreateOwnerSettings(idleSec: 120, alertSec: 20, countdownSec: 5, privacyCurtain: true, intruderCapture: true);
@@ -1429,14 +1430,16 @@ internal static class SmartLockStateMachineTests
 
         hSidePose.AdvanceSeconds(30);
         hSidePose.SimulateUserInputNow();
-        await SmartLockService.ProcessMonitorTickAsync(); // 0.50 -> 启动 5s 毛玻璃正脸复核
-        Assert(SmartLockService.IsCountingDown, "A: 0.50 < 0.55 应启动 5s 毛玻璃正脸复核");
+        await SmartLockService.ProcessMonitorTickAsync(); // 0.46 -> 启动 5s 毛玻璃正脸复核
+        Assert(SmartLockService.IsCountingDown, "A: 0.46 < 0.55 应启动 5s 毛玻璃正脸复核");
 
-        hSidePose.AdvanceSeconds(5);
-        await SmartLockService.ProcessMonitorTickAsync(); // 0.39 超时 -> 安全锁屏，但不留入侵照
+        hSidePose.AdvanceSeconds(1);
+        await SmartLockService.ProcessMonitorTickAsync(); // 启动毛玻璃连续核验并在截止时返回 0.50 -> 安全锁屏，并留存 "姿态未确认 (0.50 < 0.55)" 抓拍
         Assert(hSidePose.LockCallCount == 1, "A: 侧脸超时未转正仍必须严格执行安全锁屏");
-        Assert(hSidePose.CapturedEvidence.Count == 0,
-            $"A: [0.32, 0.55) 疑似本人侧脸超时不应污染入侵抓拍相册，实际留证数={hSidePose.CapturedEvidence.Count}");
+        Assert(hSidePose.CapturedEvidence.Count == 1 &&
+               hSidePose.CapturedEvidence[0].Scene == "姿态未确认 (0.50 < 0.55)" &&
+               Math.Abs(hSidePose.CapturedEvidence[0].Sim - 0.50) < 0.001,
+            $"A: [0.32, 0.55) 姿态未确认锁屏应保存抓拍并标注场景为 '姿态未确认 (0.50 < 0.55)'，实际留证数={hSidePose.CapturedEvidence.Count}, 场景={(hSidePose.CapturedEvidence.Count > 0 ? hSidePose.CapturedEvidence[0].Scene : "无")}");
         var sideLogs = SmartLockService.GetHistoryLogs();
         Assert(sideLogs.Any(l => l.Category == "姿态未确认") && !sideLogs.Any(l => l.Category == "陌生人拦截"),
             "A: 日志应记录为【姿态未确认】而非红标【陌生人拦截】");
@@ -1600,6 +1603,75 @@ internal static class SmartLockStateMachineTests
         await SmartLockService.ProcessMonitorTickAsync();
         Assert(immediate.LockCallCount == 1,
             "零倒计时配置下未预期异常必须立即锁屏");
+    }
+
+    private static async Task T27_ManualCleanPhotoSave_NoFaceBoxesAndUniqueFileNamesAsync()
+    {
+        string expectedDefaultDir = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "camera_photos");
+        Assert(string.Equals(CameraFaceDetectionService.DefaultPhotoDirectory, expectedDefaultDir, StringComparison.OrdinalIgnoreCase),
+            $"默认拍照目录应位于程序目录下 camera_photos，实际={CameraFaceDetectionService.DefaultPhotoDirectory}");
+
+        string tempDir = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(),
+            "RestoreDesktopIcons_PhotoTest_" + Guid.NewGuid().ToString("N")[..8]);
+
+        try
+        {
+            // 已取消的令牌必须直接返回取消态，绝不创建目录或静默落盘
+            using (var canceledCts = new CancellationTokenSource())
+            {
+                canceledCts.Cancel();
+                var canceledRes = await CameraFaceDetectionService.CapturePhotoAsync(
+                    preferredDeviceId: null,
+                    outputDirectory: tempDir,
+                    includePreviewImage: false,
+                    cancellationToken: canceledCts.Token);
+                Assert(!canceledRes.IsSuccess && canceledRes.IsCanceled, "已取消令牌调用拍照应立即返回 IsCanceled=true");
+                Assert(!System.IO.Directory.Exists(tempDir), "取消的拍照绝不得创建目标目录或写入文件");
+            }
+
+            const int width = 64;
+            const int height = 48;
+            byte[] bgra = new byte[width * height * 4];
+            // 填充纯蓝绿色 BGRA=(180, 120, 40, 255)，若存在任何红/绿框或底部信息条则像素值会显著偏移
+            for (int i = 0; i < bgra.Length; i += 4)
+            {
+                bgra[i] = 180;
+                bgra[i + 1] = 120;
+                bgra[i + 2] = 40;
+                bgra[i + 3] = 255;
+            }
+
+            var fixedTime = new DateTime(2026, 11, 27, 15, 30, 45, 123);
+            string path1 = CameraFaceDetectionService.SaveCleanPhotoJpeg(bgra, width, height, tempDir, fixedTime);
+            string path2 = CameraFaceDetectionService.SaveCleanPhotoJpeg(bgra, width, height, tempDir, fixedTime);
+
+            Assert(System.IO.File.Exists(path1), "首张拍照文件应成功落盘");
+            Assert(System.IO.File.Exists(path2), "同秒连拍第二张文件应成功落盘");
+            Assert(!string.Equals(path1, path2, StringComparison.OrdinalIgnoreCase), "同秒连拍不得覆盖已有照片");
+
+            using var bmp = new System.Drawing.Bitmap(path1);
+            Assert(bmp.Width == width && bmp.Height == height, $"保存分辨率应保持 {width}x{height}，实际 {bmp.Width}x{bmp.Height}");
+
+            // 检查中心与底部区域像素，确保无底部黑条或任何标注框覆盖
+            var centerPx = bmp.GetPixel(width / 2, height / 2);
+            var bottomPx = bmp.GetPixel(width / 2, height - 2);
+            Assert(Math.Abs(centerPx.R - 40) <= 8 && Math.Abs(centerPx.G - 120) <= 8 && Math.Abs(centerPx.B - 180) <= 8,
+                $"中心像素应为原始无框画面颜色，实际 RGB=({centerPx.R},{centerPx.G},{centerPx.B})");
+            Assert(Math.Abs(bottomPx.R - 40) <= 8 && Math.Abs(bottomPx.G - 120) <= 8 && Math.Abs(bottomPx.B - 180) <= 8,
+                $"底部像素不应叠加任何信息条或边框，实际 RGB=({bottomPx.R},{bottomPx.G},{bottomPx.B})");
+        }
+        finally
+        {
+            try
+            {
+                if (System.IO.Directory.Exists(tempDir))
+                {
+                    System.IO.Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch { }
+        }
     }
 }
 #endif
