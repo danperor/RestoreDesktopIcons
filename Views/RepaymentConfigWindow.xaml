@@ -3,8 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="✨ 信用满分守护 · 备忘配置"
         Icon="/app.png"
-        Height="490" Width="760"
-        MinWidth="660" MinHeight="400"
+        Height="490" Width="790"
+        MinWidth="710" MinHeight="400"
         WindowStartupLocation="CenterScreen"
         Background="#F0F2F5"
         FontFamily="Microsoft YaHei UI"
@@ -163,7 +163,7 @@
                           CanUserResizeRows="False"
                           MouseDoubleClick="ItemsGrid_MouseDoubleClick">
                     <DataGrid.Columns>
-                        <DataGridTemplateColumn Header="类型" Width="100">
+                        <DataGridTemplateColumn Header="类型" Width="Auto" MinWidth="120">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <Border CornerRadius="6" Padding="8,3" HorizontalAlignment="Left" Background="{Binding TypeBg}">
@@ -173,7 +173,7 @@
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
 
-                        <DataGridTemplateColumn Header="名称 / 备注" Width="*">
+                        <DataGridTemplateColumn Header="名称 / 备注" Width="*" MinWidth="100">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <StackPanel>
@@ -185,7 +185,7 @@
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
 
-                        <DataGridTextColumn Header="每月日期" Binding="{Binding ScheduleText}" Width="128">
+                        <DataGridTextColumn Header="每月日期" Binding="{Binding ScheduleText}" Width="Auto" MinWidth="136">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="Foreground" Value="#334155"/>
@@ -194,7 +194,7 @@
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
 
-                        <DataGridTemplateColumn Header="本期状态" Width="136">
+                        <DataGridTemplateColumn Header="本期状态" Width="Auto" MinWidth="140">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <Border CornerRadius="10" Padding="9,3" HorizontalAlignment="Left" Background="{Binding StatusBg}">
@@ -204,7 +204,7 @@
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
 
-                        <DataGridTemplateColumn Header="操作" Width="178">
+                        <DataGridTemplateColumn Header="操作" Width="Auto" MinWidth="178">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
