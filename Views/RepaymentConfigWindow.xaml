@@ -131,8 +131,10 @@
             <DockPanel LastChildFill="False">
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                     <Button Content="＋ 添加卡/贷款" Style="{StaticResource AddButtonStyle}" Click="BtnAdd_Click" Margin="0,0,8,0"/>
-                    <Button Content="👁 预览小备忘浮窗" Style="{StaticResource SecondaryButtonStyle}" Click="BtnPreview_Click"
+                    <Button Content="👁 预览小备忘浮窗" Style="{StaticResource SecondaryButtonStyle}" Click="BtnPreview_Click" Margin="0,0,8,0"
                             ToolTip="在桌面上预览悬浮提醒卡片样式及交互（示例不会修改真实数据）"/>
+                    <Button Content="📍 复位浮窗位置" Style="{StaticResource SecondaryButtonStyle}" Click="BtnResetWidgetPosition_Click"
+                            ToolTip="清除手动拖拽位置，恢复右下角自动递进堆叠停靠"/>
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">

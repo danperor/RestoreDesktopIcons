@@ -377,7 +377,82 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- 模块卡片 2：信用满分守护 -->
+                        <!-- 模块卡片 2：随手备忘守护 -->
+                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
+                            <StackPanel>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <Button Grid.Column="0"
+                                            Style="{StaticResource SidebarCardActionButtonStyle}"
+                                            Click="BtnOpenTodoGuard_Click"
+                                            ToolTip="点击打开「随手备忘守护」待办管理窗口">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="📝" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                            <TextBlock Text="随手备忘守护" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button Grid.Column="1"
+                                            Content="＋ 速记"
+                                            Click="BtnQuickAddTodo_Click"
+                                            FontSize="11"
+                                            FontWeight="SemiBold"
+                                            Foreground="#1D4ED8"
+                                            Background="#EFF6FF"
+                                            BorderBrush="#BFDBFE"
+                                            BorderThickness="1"
+                                            Padding="7,2"
+                                            Cursor="Hand"
+                                            ToolTip="打开 3 秒极速记一笔微浮窗">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="{x:Type Button}">
+                                                <Border x:Name="bd"
+                                                        Background="{TemplateBinding Background}"
+                                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                                        BorderThickness="{TemplateBinding BorderThickness}"
+                                                        CornerRadius="10"
+                                                        Padding="{TemplateBinding Padding}">
+                                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="bd" Property="Background" Value="#DBEAFE"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Button.Template>
+                                    </Button>
+                                </Grid>
+
+                                <Button Style="{StaticResource SidebarCardActionButtonStyle}"
+                                        Click="BtnOpenTodoGuard_Click"
+                                        Margin="0,6,0,0"
+                                        ToolTip="点击管理静默收纳与定时提醒待办">
+                                    <DockPanel LastChildFill="True">
+                                        <TextBlock DockPanel.Dock="Right" Text="管理 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{Binding TodoGuardSummary}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="#64748B"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding HasDueTodos}" Value="True">
+                                                            <Setter Property="Foreground" Value="#BE123C"/>
+                                                            <Setter Property="FontWeight" Value="SemiBold"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </DockPanel>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 模块卡片 3：信用满分守护 -->
                         <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
                             <Button Style="{StaticResource SidebarCardActionButtonStyle}"
                                     Click="BtnOpenCreditGuard_Click"

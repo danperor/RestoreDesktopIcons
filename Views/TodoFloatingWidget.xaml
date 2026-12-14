@@ -1,0 +1,339 @@
+<Window x:Class="RestoreDesktopIcons.Views.TodoFloatingWidget"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="随手备忘守护"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Topmost="True"
+        SizeToContent="Height"
+        Width="404"
+        FontFamily="Microsoft YaHei UI"
+        TextOptions.TextFormattingMode="Display">
+
+    <Window.Resources>
+        <DropShadowEffect x:Key="WidgetShadow" BlurRadius="24" ShadowDepth="6" Direction="270" Opacity="0.20" Color="#0F172A"/>
+        <DropShadowEffect x:Key="CardShadow" BlurRadius="6" ShadowDepth="1" Direction="270" Opacity="0.06" Color="#0F172A"/>
+
+        <Style x:Key="HeaderToolButtonStyle" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#64748B"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="6,2"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+                                <Setter Property="Foreground" Value="#0F172A"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="DeferButtonStyle" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="#F8FAFC"/>
+            <Setter Property="Foreground" Value="#334155"/>
+            <Setter Property="BorderBrush" Value="#E2E8F0"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="10,5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="8"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#CBD5E1"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#E2E8F0"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="EditButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource DeferButtonStyle}">
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="Foreground" Value="#475569"/>
+        </Style>
+
+        <Style x:Key="DoneButtonStyle" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="#10B981"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="11,5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="bd"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="8"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#059669"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#047857"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <!-- 留出阴影边距（与信用满分守护浮窗严格统一） -->
+    <Border Margin="14"
+            Background="#F8FAFC"
+            BorderBrush="#E2E8F0"
+            BorderThickness="1"
+            CornerRadius="14"
+            Effect="{StaticResource WidgetShadow}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- 顶部可拖拽标题栏 -->
+            <Border Grid.Row="0"
+                    Background="#FFFFFF"
+                    BorderBrush="#E2E8F0"
+                    BorderThickness="0,0,0,1"
+                    CornerRadius="14,14,0,0"
+                    Padding="14,10"
+                    Cursor="SizeAll"
+                    ToolTip="按住拖动位置；拖回右下角自动吸附，或双击/右键复位自动堆叠"
+                    MouseLeftButtonDown="Header_MouseLeftButtonDown">
+                <Border.ContextMenu>
+                    <ContextMenu>
+                        <MenuItem Header="⚡ 快速记一笔..." Click="BtnQuickAdd_Click"/>
+                        <MenuItem Header="📋 打开备忘管理窗口..." Click="BtnOpenManager_Click"/>
+                        <Separator/>
+                        <MenuItem Header="📍 复位到右下角自动堆叠" Click="MenuResetPosition_Click"/>
+                    </ContextMenu>
+                </Border.ContextMenu>
+                <DockPanel LastChildFill="False">
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                        <TextBlock Text="📝 随手备忘守护" FontSize="13" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                        <Border Background="#EFF6FF" CornerRadius="10" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtCountBadge" Text="1 项待办" FontSize="11.5" FontWeight="SemiBold" Foreground="#2563EB"/>
+                        </Border>
+                        <Border x:Name="ModeTag" Visibility="Collapsed" Background="#F5F3FF" CornerRadius="10" Padding="7,2" Margin="6,0,0,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtModeTag" Text="体验预览" FontSize="11" FontWeight="SemiBold" Foreground="#6D28D9"/>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                        <Button Content="＋"
+                                Style="{StaticResource HeaderToolButtonStyle}"
+                                Click="BtnQuickAdd_Click"
+                                ToolTip="快速记一笔新待办"/>
+                        <Button Content="⚙"
+                                Style="{StaticResource HeaderToolButtonStyle}"
+                                Click="BtnOpenManager_Click"
+                                Margin="2,0,2,0"
+                                ToolTip="打开随手备忘管理窗口"/>
+                        <TextBlock Text="⋮⋮" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                        <Button x:Name="BtnCloseView"
+                                Visibility="Collapsed"
+                                Content="✕"
+                                Style="{StaticResource HeaderToolButtonStyle}"
+                                Click="BtnCloseView_Click"
+                                Margin="4,0,0,0"
+                                ToolTip="收起当前查看视图"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- 卡片列表容器（支持高 DPI 多浮窗时自适应 MaxHeight） -->
+            <ScrollViewer x:Name="CardsScrollViewer" Grid.Row="1" MaxHeight="440" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ItemsControl x:Name="CardsItemsControl" Margin="10">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="#FFFFFF"
+                                    BorderBrush="#E2E8F0"
+                                    BorderThickness="1"
+                                    CornerRadius="12"
+                                    Padding="13,11"
+                                    Margin="0,0,0,9"
+                                    Effect="{StaticResource CardShadow}">
+                                <StackPanel>
+                                    <!-- 顶部信息行（D03：Grid 弹性占满剩余宽度，杜绝固定 MaxWidth 过早截断） -->
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <!-- 左侧图标 -->
+                                        <Border Grid.Column="0" Width="34" Height="34" CornerRadius="9" Margin="0,0,10,0" VerticalAlignment="Center">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="#EFF6FF"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsRecurring}" Value="True">
+                                                            <Setter Property="Background" Value="#F5F3FF"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding IsHighPriority}" Value="True">
+                                                            <Setter Property="Background" Value="#FFFBEB"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding IsDueNow}" Value="True">
+                                                            <Setter Property="Background" Value="#FFF1F2"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <TextBlock Text="{Binding IconGlyph}" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+
+                                        <!-- 中间自适应标题 + 备注 -->
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                            <TextBlock Text="{Binding Title}"
+                                                       FontSize="13"
+                                                       FontWeight="Bold"
+                                                       Foreground="#0F172A"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding Title}"/>
+                                            <TextBlock Text="{Binding SubtitleText}"
+                                                       FontSize="11.5"
+                                                       Foreground="#64748B"
+                                                       Margin="0,2,0,0"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding SubtitleText}"/>
+                                        </StackPanel>
+
+                                        <!-- 右上角状态胶囊标签 -->
+                                        <Border Grid.Column="2"
+                                                VerticalAlignment="Top"
+                                                CornerRadius="11"
+                                                BorderThickness="1"
+                                                Padding="8,3">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="#F1F5F9"/>
+                                                    <Setter Property="BorderBrush" Value="#E2E8F0"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsRecurring}" Value="True">
+                                                            <Setter Property="Background" Value="#F5F3FF"/>
+                                                            <Setter Property="BorderBrush" Value="#DDD6FE"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding IsHighPriority}" Value="True">
+                                                            <Setter Property="Background" Value="#FFFBEB"/>
+                                                            <Setter Property="BorderBrush" Value="#FDE68A"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding IsDueNow}" Value="True">
+                                                            <Setter Property="Background" Value="#FFF1F2"/>
+                                                            <Setter Property="BorderBrush" Value="#FECDD3"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Ellipse Width="6" Height="6" Margin="0,0,5,0" VerticalAlignment="Center">
+                                                    <Ellipse.Style>
+                                                        <Style TargetType="Ellipse">
+                                                            <Setter Property="Fill" Value="#64748B"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsRecurring}" Value="True">
+                                                                    <Setter Property="Fill" Value="#8B5CF6"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsHighPriority}" Value="True">
+                                                                    <Setter Property="Fill" Value="#F59E0B"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsDueNow}" Value="True">
+                                                                    <Setter Property="Fill" Value="#FB7185"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Ellipse.Style>
+                                                </Ellipse>
+                                                <TextBlock Text="{Binding StageBadgeText}" FontSize="11.5" FontWeight="SemiBold">
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="TextBlock">
+                                                            <Setter Property="Foreground" Value="#475569"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsRecurring}" Value="True">
+                                                                    <Setter Property="Foreground" Value="#6D28D9"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsHighPriority}" Value="True">
+                                                                    <Setter Property="Foreground" Value="#B45309"/>
+                                                                </DataTrigger>
+                                                                <DataTrigger Binding="{Binding IsDueNow}" Value="True">
+                                                                    <Setter Property="Foreground" Value="#BE123C"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+
+                                    <!-- 分割线 -->
+                                    <Border Height="1" Background="#F1F5F9" Margin="0,10,0,8"/>
+
+                                    <!-- 底部交互按钮行 -->
+                                    <DockPanel LastChildFill="False">
+                                        <Button DockPanel.Dock="Left"
+                                                Content="☕ 暂搁/下次提醒 ▾"
+                                                Style="{StaticResource DeferButtonStyle}"
+                                                Tag="{Binding}"
+                                                Click="BtnDefer_Click"
+                                                ToolTip="当前没条件或没时间做？选择下一次提醒时间或转为静默收纳"/>
+
+                                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                            <Button Content="✏ 编辑"
+                                                    Style="{StaticResource EditButtonStyle}"
+                                                    Tag="{Binding}"
+                                                    Click="BtnEdit_Click"
+                                                    Margin="0,0,6,0"
+                                                    ToolTip="编辑待办标题、备注、定时或周期规则"/>
+                                            <Button Content="{Binding DoneButtonText}"
+                                                    Style="{StaticResource DoneButtonStyle}"
+                                                    Tag="{Binding}"
+                                                    Click="BtnMarkDone_Click"
+                                                    ToolTip="{Binding DoneButtonToolTip}"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </Grid>
+    </Border>
+</Window>

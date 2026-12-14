@@ -156,6 +156,30 @@ public class MainViewModel : ViewModelBase
         }
     }
 
+    public bool HasDueTodos => TodoReminderService.GetDueCount() > 0;
+
+    public string TodoGuardSummary
+    {
+        get
+        {
+            int activeCount = TodoReminderService.GetActiveCount();
+            int dueCount = TodoReminderService.GetDueCount();
+
+            if (dueCount > 0)
+                return $"🔔 {dueCount} 项已到期 · 共 {activeCount} 项";
+
+            if (activeCount > 0)
+            {
+                DateTime? next = TodoReminderService.GetNextUpcomingRemindAt();
+                if (next.HasValue)
+                    return $"待办 {activeCount} 项 · 下次 {TodoMemoScheduleEngine.FormatFriendlyDateTime(next.Value, DateTime.Now)}";
+                return $"静默收纳 · {activeCount} 项待办";
+            }
+
+            return "静默收纳与定时提醒待办";
+        }
+    }
+
     public bool IsAutoStartupEnabled
     {
         get => AutoStartupHelper.IsAutoStartupEnabled();
@@ -288,6 +312,16 @@ public class MainViewModel : ViewModelBase
             });
         };
 
+        // 订阅随手备忘变更以实时刷新左侧栏摘要
+        TodoReminderService.StateChanged += () =>
+        {
+            System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+            {
+                OnPropertyChanged(nameof(TodoGuardSummary));
+                OnPropertyChanged(nameof(HasDueTodos));
+            });
+        };
+
         // 订阅桌面图标显隐实时变更事件，实现 UI 指示灯与状态 0 延迟秒级响应
         DesktopIconVisibilityService.VisibilityChanged += (visible) =>
         {
@@ -314,6 +348,8 @@ public class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(IsSmartLockEnabled));
         OnPropertyChanged(nameof(SmartLockSummary));
         OnPropertyChanged(nameof(CreditGuardSummary));
+        OnPropertyChanged(nameof(TodoGuardSummary));
+        OnPropertyChanged(nameof(HasDueTodos));
     }
 
     public void RefreshStatus()

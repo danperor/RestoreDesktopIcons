@@ -64,6 +64,35 @@ public partial class App : System.Windows.Application
                 Shutdown(totalFailed == 0 ? 0 : 1);
                 return;
             }
+
+            if (firstArg is "test-reminders" or "--test-reminders")
+            {
+                if (!Console.IsOutputRedirected)
+                {
+                    PInvoke.AttachConsole(PInvoke.ATTACH_PARENT_PROCESS);
+                }
+                try
+                {
+                    Console.OutputEncoding = System.Text.Encoding.UTF8;
+                    var stdOut = new StreamWriter(Console.OpenStandardOutput(), System.Text.Encoding.UTF8) { AutoFlush = true };
+                    Console.SetOut(stdOut);
+                }
+                catch { }
+
+                var (stackPassed, stackFailed, stackReport) = Tests.FloatingWidgetStackTests.RunAll();
+                var (todoPassed, todoFailed, todoReport) = Tests.TodoMemoScheduleTests.RunAll();
+                var (alarmPassed, alarmFailed, alarmReport) = Tests.DesktopAlarmSchedulerTests.RunAll();
+                int totalPassed = stackPassed + todoPassed + alarmPassed;
+                int totalFailed = stackFailed + todoFailed + alarmFailed;
+                string report = $"{stackReport}{Environment.NewLine}{todoReport}{Environment.NewLine}{alarmReport}{Environment.NewLine}>>> 备忘、单闹钟与浮窗堆叠测试汇总: 总计 {totalPassed + totalFailed} 项 | 通过 {totalPassed} | 失败 {totalFailed} <<<";
+                Console.WriteLine(report);
+                if (cmdArgs.Length > 2 && !string.IsNullOrWhiteSpace(cmdArgs[2]))
+                {
+                    try { File.WriteAllText(cmdArgs[2], report, System.Text.Encoding.UTF8); } catch { }
+                }
+                Shutdown(totalFailed == 0 ? 0 : 1);
+                return;
+            }
 #endif
 
             if (firstArg is "--minimized" or "-min" or "/min")
@@ -344,11 +373,14 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         // 常驻托盘应用：必须设置为 OnExplicitShutdown，避免主窗口隐藏或最小化时 WPF 自动退出
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
-        // 初始化全局设置、自动隐藏调度器、智能离席锁屏与系统托盘服务
+        // 初始化全局设置、自动隐藏调度器、智能离席锁屏、精准单闹钟、浮窗堆叠宿主与提醒服务
         var settings = LayoutStorageService.LoadSettings();
         AutoHideCoordinator.Initialize(settings);
         SmartLockService.Initialize(settings);
+        DesktopAlarmHost.Initialize();
+        FloatingWidgetHostCoordinator.Initialize();
         RepaymentReminderService.Initialize();
+        TodoReminderService.Initialize();
 
         // 挂载全局异常与内核级 Watchdog 守护子进程
         EmergencyRecoveryService.Initialize();
@@ -366,8 +398,11 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         };
         Exit += (s, args) =>
         {
+            FloatingWidgetHostCoordinator.ShutdownAll();
             SmartLockService.Shutdown();
             RepaymentReminderService.Shutdown();
+            TodoReminderService.Shutdown();
+            DesktopAlarmHost.Shutdown();
             EmergencyRecoveryService.RestoreDesktopIconsIfHidden("WPF Application Exit 退出");
             EmergencyRecoveryService.MarkCleanExit();
         };
