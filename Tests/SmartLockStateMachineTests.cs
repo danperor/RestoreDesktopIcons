@@ -291,7 +291,18 @@ internal static class SmartLockStateMachineTests
             ("T24_摄像头普通故障_零倒计时立即锁屏与短暂故障恢复", T24_CameraFailureSafety_ZeroCountdownAndRecoveryAsync),
             ("T25_摄像头确认外部占用_保持退避复检且不误锁", T25_CameraFailureSafety_KnownBusyRetriesWithoutLockAsync),
             ("T26_定时巡检未预期异常_限时截止锁屏与零倒计时立即锁屏", T26_UnexpectedCameraException_SafetyDeadlineAsync),
-            ("T27_手动拍照无框原图落盘_自动建目录_防重名覆盖与无标注像素校验", T27_ManualCleanPhotoSave_NoFaceBoxesAndUniqueFileNamesAsync)
+            ("T27_手动拍照无框原图落盘_自动建目录_防重名覆盖与无标注像素校验", T27_ManualCleanPhotoSave_NoFaceBoxesAndUniqueFileNamesAsync),
+            ("T28_启动规范化_旧配置永久关闭与配置损坏回退均强制进入Guarding", T28_StartupNormalization_LegacyDisabledOrCorruptedConfigAlwaysGuardingAsync),
+            ("T29_限时暂停_暂停期间不巡检不拍照不自动锁屏_手动测试锁屏仍可用", T29_PausedStopsAllDetectionButManualLockStillWorksAsync),
+            ("T30_到期必恢复_未到期不提前恢复_恢复后检测链路正常且不瞬间锁屏", T30_AutoExpiredResumesGuardingAndDetectionPipelineAsync),
+            ("T31_重复暂停覆盖重新计时_手动恢复立即生效且重复恢复幂等", T31_RepeatedPauseOverridesDeadlineAndManualResumeIdempotentAsync),
+            ("T32_认主待验拒绝暂停_警戒待验与在途认主巡检均拦截_验主通过后允许", T32_PauseRejectedDuringOwnerVerificationPendingAsync),
+            ("T33_重启与崩溃重启语义_暂停只存内存绝不持久化_重启即Guarding", T33_RestartAndCrashRestartNeverRestorePauseAsync),
+            ("T34_异常时间路径_休眠跨期首个有效Tick恢复_系统改时不篡改截止时刻", T34_SleepAcrossDeadlineAndSystemClockChangeAsync),
+            ("T35_暂停时在途摄像头异步结果作废_不倒计时不锁屏_到期链路自愈", T35_InflightCameraResultInvalidatedByPauseAsync),
+            ("T36_暂停时长边界钳制_无永久暂停_守护心跳快照契约与主循环假活自检", T36_PauseDurationClampingAndGuardStatusContractAsync),
+            ("T37_摄像头占用与硬件失效只进入退化_绝不永久关闭_恢复后退化清除", T37_CameraDegradationNeverBecomesPermanentDisableAsync),
+            ("T38_唯一迁移入口合法性矩阵_关闭中_非法状态_非法触发源_待验拦截_到期门控", T38_UniqueTransitionEntryValidationMatrixAsync)
         };
 
         int passed = 0;
@@ -713,12 +724,15 @@ internal static class SmartLockStateMachineTests
         Task autoVerifyTick = SmartLockService.ProcessMonitorTickAsync();
         Assert(SmartLockService.IsCheckingCamera && capturedSignal != null, "应已进入 CountdownAutoPollVerify 并持有信号量");
 
-        // 防绕过测试 1：倒计时/认主核验进行中，陌生人试图关闭保护或调低阈值，必须全部拦截！
-        SmartLockService.IsEnabled = false;
+        // 防绕过测试 1：倒计时/认主核验进行中，陌生人试图暂停保护或调低阈值，必须全部拦截！
+        bool pauseDuringCountdown = SmartLockService.PauseProtection(TimeSpan.FromMinutes(30));
         SmartLockService.OwnerVerifyEnabled = false;
         SmartLockService.PrivacyCurtainEnabled = false;
         SmartLockService.OwnerSimilarityThreshold = 0.25;
+        Assert(!pauseDuringCountdown, "认主倒计时期间暂停守护命令必须被拒绝");
         Assert(SmartLockService.IsEnabled, "认主倒计时期间绝不允许停用守护");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && SmartLockService.PauseUntilUtc is null,
+            "认主倒计时期间不得产生任何暂停截止状态");
         Assert(SmartLockService.OwnerVerifyEnabled, "认主倒计时期间绝不允许关闭认主模式");
         Assert(SmartLockService.PrivacyCurtainEnabled, "认主倒计时期间绝不允许关闭毛玻璃罩");
         Assert(Math.Abs(SmartLockService.OwnerSimilarityThreshold - 0.45) < 0.001, "认主倒计时期间绝不允许篡改相似度阈值");
@@ -976,7 +990,9 @@ internal static class SmartLockStateMachineTests
         Assert(SmartLockService.IsAlertArmedPendingVerification && SmartLockService.IsOwnerVerificationPending,
             "空闲满 20s 后即使定时器未 Tick，IsOwnerVerificationPending 也必须为 true");
 
-        SmartLockService.IsEnabled = false;
+        bool pauseInAlert = SmartLockService.PauseProtection(TimeSpan.FromMinutes(15));
+        Assert(!pauseInAlert && SmartLockService.ProtectionState == SmartLockProtectionState.Guarding,
+            "警戒武装态下抢点暂停必须被拒绝且保持守护");
         Assert(SmartLockService.IsEnabled, "警戒武装态下抢点停用必须被拦截");
         Assert(hStranger.DetectPresenceCallCount == 1, "拦截敏感操作后应立即触发验主，不等 250ms");
         Assert(hStranger.LockCallCount == 1, "识别到陌生人必须立即瞬锁");
@@ -1093,8 +1109,10 @@ internal static class SmartLockStateMachineTests
         h.AdvanceSeconds(60);
         h.SimulateUserInputNow();
 
-        // 陌生人抢先点停用守护（此时回调仅排队尚未执行）
-        SmartLockService.IsEnabled = false;
+        // 陌生人抢先点暂停守护（此时回调仅排队尚未执行）
+        bool pauseBeforeCallback = SmartLockService.PauseProtection(TimeSpan.FromMinutes(15));
+        Assert(!pauseBeforeCallback && SmartLockService.ProtectionState == SmartLockProtectionState.Guarding,
+            "警戒态下暂停必须被拒绝");
         Assert(SmartLockService.IsEnabled, "警戒态下停用必须被拦截");
         Assert(queuedUiActions.Count == 1, "应已排队一条立即验主回调");
 
@@ -1672,6 +1690,418 @@ internal static class SmartLockStateMachineTests
             }
             catch { }
         }
+    }
+
+    private static async Task T28_StartupNormalization_LegacyDisabledOrCorruptedConfigAlwaysGuardingAsync()
+    {
+        var h = new FakeSmartLockHarness();
+
+        // A. 旧版配置：用户曾永久停用（SmartLockEnabled=false），升级后必须直接进入 Guarding
+        var legacy = CreateOwnerSettings(ownerVerify: false);
+        legacy.SmartLockEnabled = false;
+        legacy.SmartLockSafetySchemaVersion = 0;
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), legacy);
+
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "旧配置为关闭也必须启动即守护");
+        Assert(SmartLockService.IsProtectionActive && SmartLockService.IsEnabled, "只读 IsEnabled 必须反映真实守护生效态");
+        Assert(SmartLockService.PauseUntilUtc is null && SmartLockService.PauseRemaining is null, "启动不得恢复任何历史暂停");
+        Assert(legacy.SmartLockEnabled, "启动规范化必须把原字段规范化为 true 基线，而非修改其默认值定义");
+        Assert(legacy.SmartLockSafetySchemaVersion == 2, $"一次性安全架构版本必须升级，实际={legacy.SmartLockSafetySchemaVersion}");
+        Assert(SmartLockService.GetHistoryLogs().Any(l => l.Category == "启动守护"), "启动守护必须写入历史审计日志");
+
+        // B. 配置缺失/损坏回退到模型默认值（SmartLockEnabled 默认 false）同样收敛到安全方向
+        var corruptedFallback = new AppSettingsModel();
+        Assert(!corruptedFallback.SmartLockEnabled, "前置条件：模型默认值仍保持原语义 false，未被偷改");
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), corruptedFallback);
+        Assert(SmartLockService.IsProtectionActive, "配置损坏回退默认值时仍必须守护");
+        Assert(corruptedFallback.SmartLockEnabled && corruptedFallback.SmartLockSafetySchemaVersion == 2,
+            "损坏配置回退后也必须完成一次性规范化");
+
+        // C. 规范化入口幂等：重复执行不产生任何回退
+        SmartLockService.NormalizeSafetySettingsOnStartup(corruptedFallback);
+        Assert(corruptedFallback.SmartLockEnabled && corruptedFallback.SmartLockSafetySchemaVersion == 2, "规范化必须幂等");
+        await Task.CompletedTask;
+    }
+
+    private static async Task T29_PausedStopsAllDetectionButManualLockStillWorksAsync()
+    {
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult(ownerMode: false))
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            h.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, recheckSec: 120, countdownSec: 0, ownerVerify: false));
+
+        DateTime expectedUntil = h.UtcNow.AddMinutes(30);
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(30)), "非待验状态下限时暂停必须成功");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused && !SmartLockService.IsProtectionActive,
+            "暂停后守护必须处于 Paused 且自动保护不生效");
+        Assert(SmartLockService.PauseUntilUtc == expectedUntil, "暂停截止必须等于当前 UTC + 时长");
+        Assert(SmartLockService.PauseRemaining == TimeSpan.FromMinutes(30), "暂停剩余时间必须完整反映时长");
+
+        var snapshot = SmartLockService.GetRuntimeSnapshot();
+        Assert(!snapshot.IsEnabled && snapshot.ProtectionState == SmartLockProtectionState.Paused,
+            "运行态快照必须与两态状态机一致");
+        Assert(snapshot.PauseUntilUtc == expectedUntil && snapshot.PauseRemaining == TimeSpan.FromMinutes(30),
+            "快照必须向 UI 发布暂停截止与剩余时间");
+
+        // 20 个 Tick 共推进 300 秒，远超 60s 首检阈值，但绝不允许任何巡检/拍照/自动锁屏
+        for (int i = 0; i < 20; i++)
+        {
+            h.AdvanceSeconds(15);
+            await SmartLockService.ProcessMonitorTickAsync();
+        }
+
+        Assert(h.DetectPresenceCallCount == 0, $"暂停期间绝不巡检拍照，实际检测 {h.DetectPresenceCallCount} 次");
+        Assert(h.MonitorCountdownCallCount == 0, "暂停期间绝不启动倒计时连续核验");
+        Assert(h.LockCallCount == 0, "暂停期间绝不自动锁屏");
+        Assert(SmartLockService.PauseRemaining == TimeSpan.FromMinutes(25), "暂停剩余时间必须随虚拟时钟精确递减");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused, "未到期前必须保持暂停");
+
+        // 配置窗口“立即测试锁屏”不受暂停约束，且不得改变暂停状态
+        bool manualLocked = SmartLockService.LockWorkStationNow("配置窗口手动测试锁屏");
+        Assert(manualLocked && h.LockCallCount == 1, "手动测试锁屏在暂停期间仍必须可用");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused && SmartLockService.PauseUntilUtc == expectedUntil,
+            "手动测试锁屏不得篡改暂停状态与截止时刻");
+    }
+
+    private static async Task T30_AutoExpiredResumesGuardingAndDetectionPipelineAsync()
+    {
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult(ownerMode: false))
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            h.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, countdownSec: 0, ownerVerify: false));
+
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(1)), "一分钟限时暂停必须成功");
+
+        h.AdvanceSeconds(30);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused, "未到期绝不提前恢复");
+
+        h.AdvanceSeconds(31);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "到期必须自动恢复守护");
+        Assert(SmartLockService.PauseUntilUtc is null && SmartLockService.PauseRemaining is null, "恢复后暂停状态必须彻底清零");
+        Assert(SmartLockService.GetHistoryLogs().Any(l => l.Category == "恢复守护" && l.Detail.Contains("到期")),
+            "到期恢复必须写入区别于手动恢复的审计日志");
+        Assert(!SmartLockService.IsCountingDown && h.LockCallCount == 0,
+            "恢复瞬间必须重置空闲基线，不得沿用暂停前累积空闲直接锁屏");
+
+        // 恢复后检测链路必须真正恢复：重新累计空闲至阈值后执行巡检，确认真离席仍按安全策略锁屏
+        h.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(h.DetectPresenceCallCount == 1, $"恢复后检测链路必须恢复巡检，实际检测 {h.DetectPresenceCallCount} 次");
+        Assert(h.LockCallCount == 1, "恢复后确认离席且零倒计时配置下仍应安全锁屏");
+    }
+
+    private static async Task T31_RepeatedPauseOverridesDeadlineAndManualResumeIdempotentAsync()
+    {
+        var h = new FakeSmartLockHarness();
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(ownerVerify: false));
+
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(30)), "首次暂停必须成功");
+        h.AdvanceSeconds(600);
+
+        // 重复暂停：从本次操作时刻覆盖重新计时，不累加、不保留旧截止
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(15)), "暂停中再次暂停必须成功");
+        Assert(SmartLockService.PauseUntilUtc == h.UtcNow.AddMinutes(15), "重复暂停必须覆盖为新截止时刻而非累加");
+        Assert(SmartLockService.PauseRemaining == TimeSpan.FromMinutes(15), "重复暂停后剩余时间必须等于新时长");
+        Assert(SmartLockService.GetHistoryLogs().Count(l => l.Category == "暂停守护") == 2, "两次暂停都必须留痕");
+
+        Assert(SmartLockService.ResumeProtection(), "手动恢复必须成功");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && SmartLockService.IsProtectionActive,
+            "手动恢复后立即回到守护");
+        Assert(SmartLockService.PauseUntilUtc is null && SmartLockService.PauseRemaining is null, "手动恢复必须清空暂停截止与剩余");
+        Assert(SmartLockService.GetHistoryLogs().Any(l => l.Category == "恢复守护" && l.Detail.Contains("手动")),
+            "手动恢复必须写入手动语义的审计日志");
+
+        int logCount = SmartLockService.GetHistoryLogs().Count;
+        Assert(SmartLockService.ResumeProtection(), "已处于守护时重复恢复应幂等返回成功");
+        Assert(SmartLockService.GetHistoryLogs().Count == logCount, "幂等恢复不得重复刷审计日志");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "幂等恢复后状态保持守护");
+        await Task.CompletedTask;
+    }
+
+    private static async Task T32_PauseRejectedDuringOwnerVerificationPendingAsync()
+    {
+        // A. 警戒武装待验期间：暂停必须被拒绝并立即拉起验主；原主人通过后才允许暂停
+        var hAlert = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeOwnerResult(sim: 0.86))
+        };
+        SmartLockService.InstallTestHooksAndReset(hAlert.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20));
+        hAlert.AdvanceSeconds(25);
+        Assert(SmartLockService.IsAlertArmedPendingVerification, "前置条件：空闲满 20s 后警戒必须已武装待验");
+
+        Assert(!SmartLockService.PauseProtection(TimeSpan.FromMinutes(30)), "警戒待验期间暂停必须被拒绝");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && SmartLockService.PauseUntilUtc is null,
+            "被拒绝的暂停不得留下任何暂停痕迹");
+        Assert(hAlert.DetectPresenceCallCount == 1, "拦截暂停必须立即触发静默验主而非等待下个 Tick");
+        Assert(!SmartLockService.IsAlertArmedPendingVerification, "原主人验主通过后警戒待验应解除");
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(30)), "主人身份明确后必须允许限时暂停");
+
+        // B. 在途认主定时巡检期间同样属于认主待验，暂停必须被拒绝且不打断在途核验
+        var pendingCheck = new TaskCompletionSource<FaceDetectionResult>();
+        var hOwnerCheck = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => pendingCheck.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(hOwnerCheck.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20));
+        hOwnerCheck.AdvanceSeconds(60);
+        Task inFlightTick = SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCheckingCamera, "前置条件：认主定时巡检必须在途");
+
+        Assert(!SmartLockService.PauseProtection(TimeSpan.FromMinutes(30)), "在途认主巡检期间暂停必须被拒绝");
+        Assert(SmartLockService.IsCheckingCamera, "被拒绝的暂停不得取消在途认主核验");
+
+        pendingCheck.SetResult(MakeOwnerResult(sim: 0.83));
+        await inFlightTick;
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "整个过程中保护状态必须始终为守护");
+        Assert(hOwnerCheck.LockCallCount == 0, "主人在岗巡检不得误锁屏");
+    }
+
+    private static async Task T33_RestartAndCrashRestartNeverRestorePauseAsync()
+    {
+        var h = new FakeSmartLockHarness();
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(ownerVerify: false));
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromHours(4)), "长时间暂停必须成功（用于验证重启清零）");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused, "前置条件：必须确实处于暂停");
+
+        // 正常重启：新进程只可能读到规范化后的配置，暂停仅存在内存，必然丢失
+        var restartedSettings = CreateOwnerSettings(ownerVerify: false);
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), restartedSettings);
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "正常重启必须直接守护");
+        Assert(SmartLockService.PauseUntilUtc is null && SmartLockService.PauseRemaining is null, "重启后暂停必须清零");
+
+        // 崩溃后由看门狗/指示器拉起：走同一启动路径，同样不得恢复暂停
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(45)), "再次暂停必须成功");
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(ownerVerify: false));
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && SmartLockService.PauseUntilUtc is null,
+            "崩溃重启同样必须直接守护且不恢复暂停");
+
+        // 结构性保证：配置模型上不存在任何 Pause 字段，暂停在物理上无法被持久化
+        bool hasPausePersistence = typeof(AppSettingsModel)
+            .GetProperties()
+            .Any(p => p.Name.Contains("Pause", StringComparison.OrdinalIgnoreCase));
+        Assert(!hasPausePersistence, "暂停状态绝不允许通过配置模型持久化到 settings.json");
+        await Task.CompletedTask;
+    }
+
+    private static async Task T34_SleepAcrossDeadlineAndSystemClockChangeAsync()
+    {
+        var h = new FakeSmartLockHarness();
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(ownerVerify: false));
+
+        // A. 系统休眠跨过暂停截止：期间没有任何 Tick，唤醒后首个有效 Tick 必须自动恢复
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(15)), "暂停必须成功");
+        h.AdvanceSeconds(3600);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && SmartLockService.PauseUntilUtc is null,
+            "休眠跨期后首个有效 Tick 必须恢复守护");
+
+        // B. 系统时间回拨：实时 UTC 比较下不得提前恢复，也不得篡改既定截止时刻
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(15)), "再次暂停必须成功");
+        DateTime deadline = SmartLockService.PauseUntilUtc!.Value;
+        h.UtcNow = h.UtcNow.AddMinutes(-10);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused, "系统时间回拨不得造成提前恢复");
+        Assert(SmartLockService.PauseUntilUtc == deadline, "系统时间变化不得改写已确定的暂停截止时刻");
+
+        // C. 系统时间快进跨过截止：必须按实时 UTC 自动恢复
+        h.UtcNow = deadline.AddSeconds(1);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "跨过截止时刻后必须自动恢复守护");
+        Assert(SmartLockService.PauseRemaining is null, "恢复后不再存在暂停剩余时间");
+    }
+
+    private static async Task T35_InflightCameraResultInvalidatedByPauseAsync()
+    {
+        var pendingDetection = new TaskCompletionSource<FaceDetectionResult>();
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => pendingDetection.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            h.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, countdownSec: 5, ownerVerify: false));
+
+        h.AdvanceSeconds(60);
+        Task inFlightTick = SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCheckingCamera, "前置条件：基础模式巡检必须在途挂起");
+
+        // 基础模式不属于认主待验，允许暂停；暂停必须使旧异步结果失效
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(30)), "非认主待验的在途基础巡检期间允许限时暂停");
+        pendingDetection.SetResult(MakeNoFaceResult(ownerMode: false));
+        await inFlightTick;
+
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused, "旧异步结果不得把状态改回守护");
+        Assert(!SmartLockService.IsCountingDown, "暂停后返回的旧无人结果绝不得启动锁屏倒计时");
+        Assert(h.LockCallCount == 0 && h.MonitorCountdownCallCount == 0, "暂停后旧结果绝不得引发锁屏或连续核验");
+
+        // 到期后状态机必须自愈，不因为曾被取消的在途操作而卡死
+        h.AdvanceSeconds(1801);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "到期后必须从暂停正常自愈回守护");
+    }
+
+    private static async Task T36_PauseDurationClampingAndGuardStatusContractAsync()
+    {
+        var h = new FakeSmartLockHarness();
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(ownerVerify: false));
+
+        // 下限钳制：10 秒 -> 1 分钟
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromSeconds(10)), "短时长暂停必须被接受并钳制");
+        Assert(SmartLockService.PauseUntilUtc == h.UtcNow.AddMinutes(1), "低于下限必须钳制为最小 1 分钟");
+
+        // 上限钳制：7 天 -> 24 小时（1440 分钟），任何时长都有限期
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromDays(7)), "超时长暂停必须被接受并钳制");
+        Assert(SmartLockService.PauseUntilUtc == h.UtcNow.AddMinutes(SmartLockGuardLimits.MaxPauseMinutes),
+            "超过上限必须钳制为 24 小时安全上限");
+
+        // 非法输入：零时长/负时长绝不产生永久暂停
+        Assert(SmartLockService.PauseProtection(TimeSpan.Zero), "零时长不得被解释为永久停用");
+        Assert(SmartLockService.PauseRemaining > TimeSpan.Zero && SmartLockService.PauseRemaining <= TimeSpan.FromMinutes(1),
+            "零时长必须钳制为最小 1 分钟限期");
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(-5)), "负时长不得被拒绝为异常或解释为永久停用");
+        Assert(SmartLockService.PauseRemaining > TimeSpan.Zero && SmartLockService.PauseRemaining <= TimeSpan.FromMinutes(1),
+            "负时长同样必须钳制为最小 1 分钟限期");
+
+        // 心跳快照契约：序号单调递增、PID 真实、非显式退出、状态与暂停截止一致
+        var first = SmartLockService.GetGuardStatus();
+        var second = SmartLockService.GetGuardStatus();
+        Assert(second.Sequence > first.Sequence, "心跳序号必须单调递增，供指示器丢弃乱序旧快照");
+        Assert(first.ProcessId == Environment.ProcessId, "快照必须携带真实主进程 PID");
+        Assert(!first.ExplicitShutdown, "正常运行时不得误报显式退出");
+        Assert(first.ProtectionState == SmartLockProtectionState.Paused && first.PauseUntilUtc == SmartLockService.PauseUntilUtc,
+            "快照必须如实发布两态状态与暂停截止");
+        Assert(first.HeartbeatUtc == h.UtcNow && first.MonitorLoopLastTickUtc != DateTime.MinValue,
+            "心跳与主循环 Tick 时间必须来自虚拟时钟且已初始化");
+        Assert(first.SelfCheckPassed, "启动后主循环刚推进时保护自检必须通过");
+
+        // 主循环假活：30 秒无 Tick -> 自检必须失败，绝不显示虚假健康绿色
+        h.AdvanceSeconds(30);
+        Assert(!SmartLockService.GetGuardStatus().SelfCheckPassed, "主循环超过超时阈值未推进必须自检失败");
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.GetGuardStatus().SelfCheckPassed, "主循环恢复推进后自检必须重新通过");
+    }
+
+    private static async Task T37_CameraDegradationNeverBecomesPermanentDisableAsync()
+    {
+        // A. 摄像头被外部应用占用：只进入退化，保持守护、不锁屏、不停表；恢复后退化原因必须清除
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeCameraBusyResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, recheckSec: 120));
+        h.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && SmartLockService.IsProtectionActive,
+            "摄像头异常绝不得转化为永久关闭");
+        Assert(h.LockCallCount == 0 && !SmartLockService.IsCountingDown, "外部占用属于已知兼容场景，不得误锁屏");
+        var degraded = SmartLockService.GetGuardStatus();
+        Assert(!string.IsNullOrWhiteSpace(degraded.DegradedReason) && degraded.DegradedReason.Contains("占用"),
+            $"占用异常必须上报退化原因供胶囊显示橙色，实际={degraded.DegradedReason ?? "null"}");
+
+        h.OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeOwnerResult(sim: 0.88));
+        h.AdvanceSeconds(121);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.GetGuardStatus().DegradedReason is null, "摄像头检测恢复成功后退化原因必须清除");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && h.LockCallCount == 0,
+            "主人在岗恢复后必须继续健康守护");
+
+        // B. 硬件失效 + 零倒计时：按安全策略锁屏，但运行态仍是 Guarding 而非关闭，且必须上报退化
+        var hMissing = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeHardwareMissingResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(hMissing.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 0));
+        hMissing.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+
+        Assert(hMissing.LockCallCount == 1, "硬件失效且零倒计时配置下必须执行安全锁屏");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding && SmartLockService.IsEnabled,
+            "即使安全锁屏后也不存在第三种永久关闭状态");
+        Assert(!string.IsNullOrWhiteSpace(SmartLockService.GetGuardStatus().DegradedReason),
+            "硬件失效必须上报退化原因，不得显示健康绿色");
+    }
+
+    private static async Task T38_UniqueTransitionEntryValidationMatrixAsync()
+    {
+        DateTime nowUtc = new(2026, 12, 14, 12, 0, 0, DateTimeKind.Utc);
+        DateTime futureDeadline = nowUtc.AddMinutes(10);
+        DateTime pastDeadline = nowUtc.AddSeconds(-1);
+        const SmartLockProtectionState guarding = SmartLockProtectionState.Guarding;
+        const SmartLockProtectionState paused = SmartLockProtectionState.Paused;
+        TimeSpan duration = TimeSpan.FromMinutes(15);
+
+        bool Validate(
+            SmartLockProtectionState current,
+            SmartLockProtectionState target,
+            TimeSpan? pauseDuration,
+            SmartLockService.ProtectionTransitionTrigger trigger,
+            bool shuttingDown = false,
+            bool sensitivePending = false,
+            DateTime? deadline = null) =>
+            SmartLockService.ValidateProtectionTransition(
+                current, target, pauseDuration, trigger, nowUtc, deadline, shuttingDown, sensitivePending);
+
+        // 关闭中：任何目标与触发源都必须被拒绝
+        Assert(!Validate(guarding, paused, duration, SmartLockService.ProtectionTransitionTrigger.ManualPause, shuttingDown: true),
+            "程序关闭中不得接受暂停");
+        Assert(!Validate(paused, guarding, null, SmartLockService.ProtectionTransitionTrigger.AutoExpired, shuttingDown: true, deadline: pastDeadline),
+            "程序关闭中不得再发生到期迁移");
+
+        // 非法目标状态：绝不存在第三种运行态
+        Assert(!Validate(guarding, (SmartLockProtectionState)99, duration, SmartLockService.ProtectionTransitionTrigger.ManualPause),
+            "非法目标状态必须被拒绝");
+
+        // 启动规范化：只进入 Guarding，且不受认主待验与历史暂停影响
+        Assert(!Validate(guarding, paused, duration, SmartLockService.ProtectionTransitionTrigger.Startup),
+            "启动触发源绝不允许进入暂停");
+        Assert(Validate(guarding, guarding, null, SmartLockService.ProtectionTransitionTrigger.Startup),
+            "启动进入守护必须合法");
+        Assert(Validate(paused, guarding, null, SmartLockService.ProtectionTransitionTrigger.Startup, sensitivePending: true, deadline: futureDeadline),
+            "启动恢复优先级最高，必须能直接清零历史暂停");
+
+        // 暂停：只接受带时长的手动暂停命令，认主待验期间拒绝
+        Assert(!Validate(guarding, paused, duration, SmartLockService.ProtectionTransitionTrigger.AutoExpired),
+            "到期触发源不得制造暂停");
+        Assert(!Validate(guarding, paused, duration, SmartLockService.ProtectionTransitionTrigger.ManualResume),
+            "恢复触发源不得制造暂停");
+        Assert(!Validate(guarding, paused, null, SmartLockService.ProtectionTransitionTrigger.ManualPause),
+            "缺失时长的暂停必须被拒绝，杜绝无限期暂停");
+        Assert(!Validate(guarding, paused, duration, SmartLockService.ProtectionTransitionTrigger.ManualPause, sensitivePending: true),
+            "认主待验期间暂停必须被拒绝");
+        Assert(Validate(guarding, paused, duration, SmartLockService.ProtectionTransitionTrigger.ManualPause),
+            "非待验的带时长手动暂停必须合法");
+        Assert(Validate(paused, paused, duration, SmartLockService.ProtectionTransitionTrigger.ManualPause, deadline: futureDeadline),
+            "暂停中的重复暂停覆盖必须合法");
+
+        // 手动恢复：无论当前处于哪一态都合法（幂等早退由迁移函数处理）
+        Assert(Validate(guarding, guarding, null, SmartLockService.ProtectionTransitionTrigger.ManualResume),
+            "守护中重复手动恢复合法（幂等）");
+        Assert(Validate(paused, guarding, null, SmartLockService.ProtectionTransitionTrigger.ManualResume, deadline: futureDeadline),
+            "暂停中手动恢复合法");
+
+        // 未知触发源不得进入 Guarding
+        Assert(!Validate(paused, guarding, null, (SmartLockService.ProtectionTransitionTrigger)99, deadline: pastDeadline),
+            "未定义触发源必须被拒绝");
+
+        // 到期恢复门控：只有 Paused 且已到截止时刻才允许
+        Assert(!Validate(guarding, guarding, null, SmartLockService.ProtectionTransitionTrigger.AutoExpired),
+            "非暂停状态不存在到期恢复");
+        Assert(!Validate(paused, guarding, null, SmartLockService.ProtectionTransitionTrigger.AutoExpired, deadline: futureDeadline),
+            "未到截止时刻不得提前恢复");
+        Assert(Validate(paused, guarding, null, SmartLockService.ProtectionTransitionTrigger.AutoExpired, deadline: pastDeadline),
+            "已到截止时刻必须允许自动恢复");
+        Assert(Validate(paused, guarding, null, SmartLockService.ProtectionTransitionTrigger.AutoExpired),
+            "暂停但缺失截止时刻时必须按安全方向允许恢复");
+        await Task.CompletedTask;
     }
 }
 #endif

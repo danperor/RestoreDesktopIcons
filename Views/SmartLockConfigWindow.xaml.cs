@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Services;
 using WpfButton = System.Windows.Controls.Button;
 
@@ -211,13 +212,31 @@ public partial class SmartLockConfigWindow : Window
         }
     }
 
+    private void SyncProtectionStateControls()
+    {
+        bool isPaused = SmartLockService.ProtectionState == SmartLockProtectionState.Paused;
+        TimeSpan pauseRemaining = SmartLockService.PauseRemaining ?? TimeSpan.Zero;
+        string remainingText = $"{(int)pauseRemaining.TotalHours:00}:{pauseRemaining.Minutes:00}:{pauseRemaining.Seconds:00}";
+        string resumeAtLocal = SmartLockService.PauseUntilUtc.HasValue
+            ? SmartLockService.PauseUntilUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+            : DateTime.Now.Add(pauseRemaining).ToString("yyyy-MM-dd HH:mm:ss");
+        string stateText = isPaused
+            ? $"⏸ 限时暂停：剩余 {remainingText} · {resumeAtLocal} 恢复"
+            : "🔒 离席自动锁屏：守护中";
+
+        TxtProtectionState.Text = stateText;
+        TxtProtectionState.ToolTip = isPaused ? stateText : null;
+        BtnPauseProtection.IsEnabled = !isPaused;
+        BtnResumeProtection.IsEnabled = isPaused;
+    }
+
     private void SyncControlsFromService(bool forceSyncTextBoxes = false)
     {
         _isInitializing = true;
         try
         {
             var cfg = SmartLockService.TimingConfig;
-            ChkEnableSmartLock.IsChecked = SmartLockService.IsEnabled;
+            SyncProtectionStateControls();
 
             HighlightScenePreset(cfg);
 
@@ -937,13 +956,14 @@ public partial class SmartLockConfigWindow : Window
 
     private void RefreshLiveStatusOnly()
     {
+        SyncProtectionStateControls();
         TxtLiveStatus.Text = SmartLockService.LiveStatusText;
 
-        if (!SmartLockService.IsEnabled)
+        if (SmartLockService.ProtectionState == SmartLockProtectionState.Paused)
         {
-            StatusBadgeBorder.Background = BadgeGrayBg;
-            StatusDot.Fill = BadgeGrayDot;
-            TxtLiveStatus.Foreground = BadgeGrayFg;
+            StatusBadgeBorder.Background = BadgeWarnBg;
+            StatusDot.Fill = BadgeWarnDot;
+            TxtLiveStatus.Foreground = BadgeWarnFg;
         }
         else if (SmartLockService.IsCountingDown)
         {
@@ -980,11 +1000,24 @@ public partial class SmartLockConfigWindow : Window
         }
     }
 
-    private void ChkEnableSmartLock_Click(object sender, RoutedEventArgs e)
+    private void BtnPauseProtection_Click(object sender, RoutedEventArgs e)
     {
-        if (_isInitializing) return;
-        SmartLockService.IsEnabled = ChkEnableSmartLock.IsChecked == true;
-        ChkEnableSmartLock.IsChecked = SmartLockService.IsEnabled;
+        TimeSpan? duration = SmartLockPauseDialog.Prompt(this);
+        if (duration.HasValue)
+        {
+            SmartLockService.PauseProtection(duration.Value);
+        }
+
+        SyncControlsFromService();
+        RefreshLiveStatusOnly();
+        TrayIconService.UpdateMenuStates();
+    }
+
+    private void BtnResumeProtection_Click(object sender, RoutedEventArgs e)
+    {
+        SmartLockService.ResumeProtection();
+        SyncControlsFromService();
+        RefreshLiveStatusOnly();
         TrayIconService.UpdateMenuStates();
     }
 

@@ -15,6 +15,7 @@ namespace RestoreDesktopIcons;
 public partial class App : System.Windows.Application
 {
     private static Mutex? _singleInstanceMutex;
+    private GuardIndicatorSupervisor? _guardIndicatorSupervisor;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -36,6 +37,22 @@ public partial class App : System.Windows.Application
                 return;
             }
 
+            if (firstArg == "--guard-indicator")
+            {
+                if (cmdArgs.Length > 3 &&
+                    cmdArgs[2].Equals("--parent-pid", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(cmdArgs[3], out int indicatorParentPid))
+                {
+                    int indicatorExitCode = GuardIndicatorProcess.Run(indicatorParentPid);
+                    Shutdown(indicatorExitCode);
+                }
+                else
+                {
+                    Shutdown(2);
+                }
+                return;
+            }
+
 #if DEBUG
             if (firstArg is "test-smartlock" or "--test-smartlock")
             {
@@ -53,9 +70,15 @@ public partial class App : System.Windows.Application
 
                 var (policyPassed, policyFailed, policyReport) = Tests.SmartLockTimingPolicyTests.RunAll();
                 var (smPassed, smFailed, smReport) = Tests.SmartLockStateMachineTests.RunAllAsync().GetAwaiter().GetResult();
-                int totalPassed = policyPassed + smPassed;
-                int totalFailed = policyFailed + smFailed;
-                string report = $"{policyReport}{Environment.NewLine}{smReport}{Environment.NewLine}>>> 全部测试汇总: 总计 {totalPassed + totalFailed} 项 | 通过 {totalPassed} | 失败 {totalFailed} <<<";
+                var (guardPassed, guardFailed, guardReport) = Tests.GuardIndicatorHealthPolicyTest.RunAll();
+                var (limiterPassed, limiterFailed, limiterReport) = Tests.RestartLimiterTest.RunAll();
+                // IPC 回环测试含真实异步等待，必须放到线程池执行，避免 WPF 同步上下文被 GetResult 阻塞造成死锁
+                var (ipcServerPassed, ipcServerFailed, ipcServerReport) = Task.Run(() => Tests.GuardIndicatorServerTest.RunAllAsync()).GetAwaiter().GetResult();
+                var (ipcClientPassed, ipcClientFailed, ipcClientReport) = Task.Run(() => Tests.GuardIndicatorClientTest.RunAllAsync()).GetAwaiter().GetResult();
+                var (supervisorPassed, supervisorFailed, supervisorReport) = Tests.GuardIndicatorSupervisorTest.RunAll();
+                int totalPassed = policyPassed + smPassed + guardPassed + limiterPassed + ipcServerPassed + ipcClientPassed + supervisorPassed;
+                int totalFailed = policyFailed + smFailed + guardFailed + limiterFailed + ipcServerFailed + ipcClientFailed + supervisorFailed;
+                string report = $"{policyReport}{Environment.NewLine}{smReport}{Environment.NewLine}{guardReport}{Environment.NewLine}{limiterReport}{Environment.NewLine}{ipcServerReport}{Environment.NewLine}{ipcClientReport}{Environment.NewLine}{supervisorReport}{Environment.NewLine}>>> 全部测试汇总: 总计 {totalPassed + totalFailed} 项 | 通过 {totalPassed} | 失败 {totalFailed} <<<";
                 Console.WriteLine(report);
                 if (cmdArgs.Length > 2 && !string.IsNullOrWhiteSpace(cmdArgs[2]))
                 {
@@ -373,6 +396,13 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         // 常驻托盘应用：必须设置为 OnExplicitShutdown，避免主窗口隐藏或最小化时 WPF 自动退出
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
+        _guardIndicatorSupervisor = new GuardIndicatorSupervisor(
+            () => SmartLockService.GetGuardStatus(),
+            duration => SmartLockService.PauseProtection(duration),
+            () => SmartLockService.ResumeProtection(),
+            () => SmartLockService.OpenConfigWindow());
+        _guardIndicatorSupervisor.Start();
+
         // 初始化全局设置、自动隐藏调度器、智能离席锁屏、精准单闹钟、浮窗堆叠宿主与提醒服务
         var settings = LayoutStorageService.LoadSettings();
         AutoHideCoordinator.Initialize(settings);
@@ -398,6 +428,7 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         };
         Exit += (s, args) =>
         {
+            _guardIndicatorSupervisor?.Shutdown();
             FloatingWidgetHostCoordinator.ShutdownAll();
             SmartLockService.Shutdown();
             RepaymentReminderService.Shutdown();
@@ -407,8 +438,11 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
             EmergencyRecoveryService.MarkCleanExit();
         };
 
+        AppLogger.Info($"[Startup] 开始创建主窗口 PID={Environment.ProcessId}");
         var mainWindow = new Views.MainWindow();
+        AppLogger.Info($"[Startup] 主窗口创建完成 PID={Environment.ProcessId}");
         TrayIconService.Initialize(mainWindow);
+        AppLogger.Info($"[Startup] 托盘初始化返回 PID={Environment.ProcessId}");
 
         if (startMinimized)
         {

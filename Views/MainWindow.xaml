@@ -347,10 +347,19 @@
                                         </StackPanel>
                                     </Button>
 
-                                    <CheckBox Grid.Column="1"
-                                              Style="{StaticResource ModernToggleSwitchStyle}"
-                                              IsChecked="{Binding IsSmartLockEnabled}"
-                                              ToolTip="一键开启 / 停用智能离席自动锁屏"/>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Content="⏸ 暂停"
+                                                Style="{StaticResource SidebarCardActionButtonStyle}"
+                                                IsEnabled="{Binding IsSmartLockGuarding}"
+                                                Click="BtnPauseSmartLock_Click"
+                                                ToolTip="限时暂停离席锁屏，到期自动恢复"/>
+                                        <Button Content="↻ 恢复"
+                                                Style="{StaticResource SidebarCardActionButtonStyle}"
+                                                IsEnabled="{Binding IsSmartLockPaused}"
+                                                Click="BtnResumeSmartLock_Click"
+                                                Margin="8,0,0,0"
+                                                ToolTip="立即恢复离席锁屏守护"/>
+                                    </StackPanel>
                                 </Grid>
 
                                 <Button Style="{StaticResource SidebarCardActionButtonStyle}"
@@ -364,9 +373,13 @@
                                                 <Style TargetType="TextBlock">
                                                     <Setter Property="Foreground" Value="#64748B"/>
                                                     <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsSmartLockEnabled}" Value="True">
+                                                        <DataTrigger Binding="{Binding IsSmartLockGuarding}" Value="True">
                                                             <Setter Property="Foreground" Value="#15803D"/>
                                                             <Setter Property="FontWeight" Value="Medium"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding IsSmartLockPaused}" Value="True">
+                                                            <Setter Property="Foreground" Value="#B45309"/>
+                                                            <Setter Property="FontWeight" Value="SemiBold"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>

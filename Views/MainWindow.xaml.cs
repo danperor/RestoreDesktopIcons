@@ -12,7 +12,9 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
+        AppLogger.Info("[Startup] MainWindow.InitializeComponent 开始");
         InitializeComponent();
+        AppLogger.Info("[Startup] MainWindow.InitializeComponent 完成");
         Activated += (_, _) =>
         {
             if (DataContext is MainViewModel vm)
@@ -73,6 +75,20 @@ public partial class MainWindow : Window
     private void BtnOpenSmartLock_Click(object sender, RoutedEventArgs e)
     {
         SmartLockService.OpenConfigWindow();
+    }
+
+    private void BtnPauseSmartLock_Click(object sender, RoutedEventArgs e)
+    {
+        TimeSpan? duration = SmartLockPauseDialog.Prompt(this);
+        if (duration.HasValue)
+        {
+            SmartLockService.PauseProtection(duration.Value);
+        }
+    }
+
+    private void BtnResumeSmartLock_Click(object sender, RoutedEventArgs e)
+    {
+        SmartLockService.ResumeProtection();
     }
 
     private void BtnOpenCreditGuard_Click(object sender, RoutedEventArgs e)

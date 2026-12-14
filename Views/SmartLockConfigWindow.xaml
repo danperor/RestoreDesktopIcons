@@ -138,44 +138,70 @@
 
     <Grid Margin="12">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/><!-- 0: 顶部总开关与快捷测试栏 -->
+            <RowDefinition Height="Auto"/><!-- 0: 顶部守护状态与快捷测试栏 -->
             <RowDefinition Height="Auto"/><!-- 1: 基础巡检参数与实时守护时间轴卡片 -->
             <RowDefinition Height="Auto"/><!-- 2: 本地 ONNX 主人 1:1 认主与进阶防护卡片 -->
             <RowDefinition Height="*"/>   <!-- 3: 底部双栏（左侧预览/证据回看台 + 右侧巡检记录/入侵留证双标签） -->
             <RowDefinition Height="Auto"/><!-- 4: 底部说明 -->
         </Grid.RowDefinitions>
 
-        <!-- ====== 0. 顶部总开关与实时状态栏 ====== -->
+        <!-- ====== 0. 顶部守护状态与实时状态栏 ====== -->
         <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,9" Margin="0,0,0,8">
             <DockPanel LastChildFill="False">
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                    <CheckBox x:Name="ChkEnableSmartLock"
-                              Content="🔒 启用智能离席自动锁屏"
-                              FontSize="13.5"
-                              FontWeight="Bold"
-                              Foreground="#0F172A"
-                              VerticalAlignment="Center"
-                              Click="ChkEnableSmartLock_Click"/>
+                    <Border Background="#EFF6FF"
+                            BorderBrush="#BFDBFE"
+                            BorderThickness="1"
+                            CornerRadius="6"
+                            Padding="10,4"
+                            VerticalAlignment="Center"
+                            ToolTip="离席守护仅支持限时暂停或立即恢复，不提供永久停用；手动测试锁屏不受暂停影响">
+                        <TextBlock x:Name="TxtProtectionState"
+                                   Text="🔒 离席自动锁屏：守护中"
+                                   FontSize="13"
+                                   FontWeight="Bold"
+                                   Foreground="#1D4ED8"
+                                   VerticalAlignment="Center"
+                                   MaxWidth="240"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </Border>
 
                     <Border x:Name="StatusBadgeBorder"
                             Background="#F1F5F9"
                             CornerRadius="12"
                             Padding="10,3.5"
-                            Margin="12,0,0,0"
+                            Margin="8,0,0,0"
                             VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="#94A3B8" Margin="0,0,6,0" VerticalAlignment="Center"/>
                             <TextBlock x:Name="TxtLiveStatus"
-                                       Text="已停用"
+                                       Text="守护中"
                                        FontSize="12"
                                        FontWeight="SemiBold"
                                        Foreground="#475569"
-                                       VerticalAlignment="Center"/>
+                                       VerticalAlignment="Center"
+                                       MaxWidth="180"
+                                       TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                    <Button x:Name="BtnPauseProtection"
+                            Content="⏸ 限时暂停"
+                            Style="{StaticResource SecondaryButtonStyle}"
+                            Padding="9,4"
+                            Click="BtnPauseProtection_Click"
+                            Margin="0,0,6,0"
+                            ToolTip="选择 1 分钟至 24 小时的限时暂停时长"/>
+                    <Button x:Name="BtnResumeProtection"
+                            Content="↻ 立即恢复"
+                            Style="{StaticResource SecondaryButtonStyle}"
+                            Padding="9,4"
+                            Click="BtnResumeProtection_Click"
+                            Margin="0,0,8,0"
+                            IsEnabled="False"
+                            ToolTip="结束限时暂停并立即恢复离席守护"/>
                     <Button x:Name="BtnTestCamera"
                             Content="📸 立即测试识别"
                             Style="{StaticResource PrimaryButtonStyle}"
@@ -185,7 +211,7 @@
                     <Button Content="🔐 立即测试锁屏"
                             Style="{StaticResource SecondaryButtonStyle}"
                             Click="BtnTestLock_Click"
-                            ToolTip="立即调用系统 LockWorkStation 测试锁屏功能"/>
+                            ToolTip="立即调用系统 LockWorkStation 测试锁屏功能，不受限时暂停影响"/>
                 </StackPanel>
             </DockPanel>
         </Border>

@@ -18,6 +18,8 @@ public static class TrayIconService
     private static ToolStripMenuItem? _autoHideItem;
     private static ToolStripMenuItem? _smartLockConfigItem;
     private static ToolStripMenuItem? _smartLockItem;
+    private static ToolStripMenuItem? _smartLockPauseMenu;
+    private static ToolStripMenuItem? _smartLockResumeItem;
     private static ToolStripMenuItem? _desktopClickItem;
     private static ToolStripMenuItem? _triggerMenu;
     private static ToolStripMenuItem? _delayMenu;
@@ -67,19 +69,59 @@ public static class TrayIconService
         };
         _contextMenu.Items.Add(_todoPeekItem);
 
-        // 1.1 智能离席锁屏（独立子界面入口 + 快捷开关）
+        // 1.1 智能离席锁屏（独立子界面入口 + 只读状态与限时暂停）
         _smartLockConfigItem = new ToolStripMenuItem("🔒 智能离席锁屏配置...", null, (_, _) =>
         {
             bool hasUnread = IntruderEvidenceService.GetUnreadCount() > 0;
             SmartLockService.OpenConfigWindow(openIntruderTab: hasUnread);
         });
         _contextMenu.Items.Add(_smartLockConfigItem);
-        _smartLockItem = new ToolStripMenuItem("🛡 启用离席自动锁屏", null, (_, _) =>
+        _smartLockItem = new ToolStripMenuItem("🛡 离席自动锁屏：守护中")
         {
-            SmartLockService.IsEnabled = !SmartLockService.IsEnabled;
-            UpdateMenuStates();
-        });
+            Enabled = false
+        };
         _contextMenu.Items.Add(_smartLockItem);
+
+        _smartLockPauseMenu = new ToolStripMenuItem("⏸ 暂停离席锁屏");
+        (int Minutes, string Label)[] pauseOptions =
+        [
+            (15, "15 分钟"),
+            (30, "30 分钟"),
+            (60, "1 小时"),
+            (120, "2 小时"),
+            (240, "4 小时")
+        ];
+        foreach (var (minutes, label) in pauseOptions)
+        {
+            int currentMinutes = minutes;
+            _smartLockPauseMenu.DropDownItems.Add(new ToolStripMenuItem(label, null, (_, _) =>
+            {
+                SmartLockService.PauseProtection(TimeSpan.FromMinutes(currentMinutes));
+                UpdateMenuStates();
+            }));
+        }
+        _smartLockPauseMenu.DropDownItems.Add(new ToolStripMenuItem("自定义...", null, (_, _) =>
+        {
+            TimeSpan? duration = Views.SmartLockPauseDialog.Prompt(_mainWindow);
+            if (duration.HasValue)
+            {
+                SmartLockService.PauseProtection(duration.Value);
+            }
+            UpdateMenuStates();
+        }));
+        _contextMenu.Items.Add(_smartLockPauseMenu);
+
+        _smartLockResumeItem = new ToolStripMenuItem("↻ 立即恢复守护", null, (_, _) =>
+        {
+            SmartLockService.ResumeProtection();
+            UpdateMenuStates();
+        })
+        {
+            Visible = false,
+            Enabled = false
+        };
+        _contextMenu.Items.Add(_smartLockResumeItem);
+        _contextMenu.Opening += (_, _) => UpdateMenuStates();
 
         // 1.2 信用守护备忘（独立插件式入口）
         _contextMenu.Items.Add(new ToolStripMenuItem("✨ 信用满分守护...", null, (_, _) =>
@@ -198,13 +240,16 @@ public static class TrayIconService
         // 提取程序主图标
         Icon appIcon = ExtractApplicationIcon();
 
+        AppLogger.Info("[Startup] NotifyIcon 构造开始");
         _notifyIcon = new NotifyIcon
         {
             Icon = appIcon,
             Text = "Windows 桌面图标守护程序",
-            Visible = true,
             ContextMenuStrip = _contextMenu
         };
+        AppLogger.Info("[Startup] NotifyIcon.Visible=true 开始");
+        _notifyIcon.Visible = true;
+        AppLogger.Info("[Startup] NotifyIcon.Visible=true 完成");
 
         _notifyIcon.MouseClick += (_, e) =>
         {
@@ -225,11 +270,14 @@ public static class TrayIconService
 
         AutoHideCoordinator.StateChanged += UpdateMenuStates;
         SmartLockService.StateChanged += UpdateMenuStates;
+        SmartLockService.StatusTicked += UpdateMenuStates;
         SmartLockService.UnreadIntruderDetectedOnUnlock += OnUnreadIntruderDetectedOnUnlock;
         IntruderEvidenceService.EvidenceChanged += OnIntruderEvidenceChanged;
         RepaymentReminderService.StateChanged += UpdateMenuStates;
         TodoReminderService.StateChanged += UpdateMenuStates;
+        AppLogger.Info("[Startup] 首次 UpdateMenuStates 开始");
         UpdateMenuStates();
+        AppLogger.Info("[Startup] 首次 UpdateMenuStates 完成");
 
         AppLogger.Info("[Tray] 系统托盘图标服务初始化完成");
     }
@@ -295,8 +343,31 @@ public static class TrayIconService
         if (_autoHideItem != null)
             _autoHideItem.Checked = AutoHideCoordinator.IsEnabled;
 
+        bool isSmartLockPaused = SmartLockService.ProtectionState == SmartLockProtectionState.Paused;
+        TimeSpan pauseRemaining = SmartLockService.PauseRemaining ?? TimeSpan.Zero;
+        string pauseRemainingText = $"{(int)pauseRemaining.TotalHours:00}:{pauseRemaining.Minutes:00}:{pauseRemaining.Seconds:00}";
+        DateTime pauseResumeAt = SmartLockService.PauseUntilUtc?.ToLocalTime() ?? DateTime.Now.Add(pauseRemaining);
+        string pauseResumeAtLocal = pauseResumeAt.ToString("yyyy-MM-dd HH:mm:ss");
+
         if (_smartLockItem != null)
-            _smartLockItem.Checked = SmartLockService.IsEnabled;
+        {
+            _smartLockItem.Text = isSmartLockPaused
+                ? $"🛡 离席自动锁屏：已暂停（剩余 {pauseRemainingText} · {pauseResumeAtLocal} 恢复）"
+                : "🛡 离席自动锁屏：守护中";
+        }
+
+        if (_smartLockPauseMenu != null)
+        {
+            _smartLockPauseMenu.Text = isSmartLockPaused
+                ? "⏸ 重新设置暂停时长"
+                : "⏸ 暂停离席锁屏";
+        }
+
+        if (_smartLockResumeItem != null)
+        {
+            _smartLockResumeItem.Visible = isSmartLockPaused;
+            _smartLockResumeItem.Enabled = isSmartLockPaused;
+        }
 
         if (_smartLockConfigItem != null)
         {
@@ -385,13 +456,15 @@ public static class TrayIconService
                 ? $"自动隐藏: 开({delayText},{triggerDesc})"
                 : "自动隐藏: 关";
 
-            string lockDesc = SmartLockService.IsEnabled
-                ? (SmartLockService.IsOwnerVerificationActive
+            string lockDesc = isSmartLockPaused
+                ? $"离席暂停 {pauseRemainingText}"
+                : (SmartLockService.IsOwnerVerificationActive
                     ? $"认主锁屏: 开({SmartLockService.InputAlertIdleSeconds}s/{SmartLockService.IdleThresholdSeconds}s)"
-                    : $"离席锁屏: 开({SmartLockService.IdleThresholdSeconds}s)")
-                : "离席锁屏: 关";
+                    : $"离席锁屏: 开({SmartLockService.IdleThresholdSeconds}s)");
 
-            string tooltip = $"桌面图标守护程序\n{hideDesc}\n{lockDesc}";
+            string tooltip = isSmartLockPaused
+                ? $"桌面图标守护程序\n{hideDesc}\n{lockDesc}\n恢复 {pauseResumeAt:MM-dd HH:mm}"
+                : $"桌面图标守护程序\n{hideDesc}\n{lockDesc}";
             _notifyIcon.Text = tooltip.Length <= 63 ? tooltip : tooltip[..63];
         }
     }
@@ -419,6 +492,7 @@ public static class TrayIconService
         AppLogger.Info("[Tray] 用户通过托盘右键菜单选择退出程序");
         AutoHideCoordinator.StateChanged -= UpdateMenuStates;
         SmartLockService.StateChanged -= UpdateMenuStates;
+        SmartLockService.StatusTicked -= UpdateMenuStates;
         SmartLockService.UnreadIntruderDetectedOnUnlock -= OnUnreadIntruderDetectedOnUnlock;
         IntruderEvidenceService.EvidenceChanged -= OnIntruderEvidenceChanged;
         RepaymentReminderService.StateChanged -= UpdateMenuStates;

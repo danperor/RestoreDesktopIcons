@@ -1,0 +1,38 @@
+<Window x:Class="RestoreDesktopIcons.Views.SmartLockPauseDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="限时暂停离席锁屏"
+        Width="420"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        FontFamily="Microsoft YaHei UI"
+        Background="#F8FAFC">
+    <Border Margin="18" Padding="20" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="12">
+        <StackPanel>
+            <TextBlock Text="限时暂停离席锁屏" FontSize="18" FontWeight="SemiBold" Foreground="#0F172A"/>
+            <TextBlock Text="暂停只持续指定时长，到期自动恢复；重启程序会立即恢复守护。"
+                       Margin="0,8,0,18" TextWrapping="Wrap" Foreground="#64748B" FontSize="12"/>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="2*"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="ValueTextBox" Grid.Column="0" Text="30" Margin="0,0,10,0"
+                         Padding="10,7" FontSize="15" VerticalContentAlignment="Center"
+                         TextChanged="Input_Changed"/>
+                <ComboBox x:Name="UnitComboBox" Grid.Column="1" Padding="8,6" FontSize="14"
+                          SelectionChanged="Input_Changed" SelectedIndex="0">
+                    <ComboBoxItem Content="分钟"/>
+                    <ComboBoxItem Content="小时"/>
+                </ComboBox>
+            </Grid>
+            <TextBlock x:Name="RecoveryTextBlock" Margin="0,12,0,0" Foreground="#B45309" FontWeight="SemiBold" TextWrapping="Wrap"/>
+            <TextBlock x:Name="ValidationTextBlock" Margin="0,6,0,0" Foreground="#DC2626" TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+                <Button Content="取消" Width="86" Padding="0,7" Margin="0,0,10,0" IsCancel="True"/>
+                <Button Content="确认暂停" Width="106" Padding="0,7" IsDefault="True" Click="Confirm_Click"/>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>

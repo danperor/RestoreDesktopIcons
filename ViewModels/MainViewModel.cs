@@ -97,37 +97,21 @@ public class MainViewModel : ViewModelBase
         }
     }
 
-    public bool IsSmartLockEnabled
-    {
-        get => SmartLockService.IsEnabled;
-        set
-        {
-            if (SmartLockService.IsEnabled != value)
-            {
-                SmartLockService.IsEnabled = value;
-                bool rejected = SmartLockService.IsEnabled != value;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(SmartLockSummary));
+    public bool IsSmartLockEnabled => SmartLockService.IsProtectionActive;
 
-                // 若停用操作被认主待验期防绕过策略拦截，需在下一帧再次通知 WPF TwoWay CheckBox 回弹至真实勾选状态
-                if (rejected)
-                {
-                    System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
-                    {
-                        OnPropertyChanged(nameof(IsSmartLockEnabled));
-                        OnPropertyChanged(nameof(SmartLockSummary));
-                    });
-                }
-            }
-        }
-    }
+    public bool IsSmartLockGuarding => SmartLockService.ProtectionState == SmartLockProtectionState.Guarding;
+
+    public bool IsSmartLockPaused => SmartLockService.ProtectionState == SmartLockProtectionState.Paused;
 
     public string SmartLockSummary
     {
         get
         {
-            if (!SmartLockService.IsEnabled)
-                return "未开启 · 点击配置与测试";
+            if (SmartLockService.ProtectionState == SmartLockProtectionState.Paused)
+            {
+                TimeSpan remaining = SmartLockService.PauseRemaining ?? TimeSpan.Zero;
+                return $"已暂停 {remaining.Hours:00}:{remaining.Minutes:00}:{remaining.Seconds:00} · 到期自动恢复";
+            }
 
             int sec = SmartLockService.IdleThresholdSeconds;
             string idleText = sec >= 60 && sec % 60 == 0 ? $"{sec / 60}分钟" : $"{sec}秒";
@@ -250,6 +234,7 @@ public class MainViewModel : ViewModelBase
 
     public MainViewModel()
     {
+        AppLogger.Info("[Startup] MainViewModel 构造开始");
         SaveLayoutCommand = new RelayCommand(SaveLayout, () => !IsBusy);
         RestoreLayoutCommand = new RelayCommand(RestoreLayout, () => CanRestoreOrDelete);
         DeleteLayoutCommand = new RelayCommand(DeleteLayout, () => CanRestoreOrDelete);
@@ -264,12 +249,16 @@ public class MainViewModel : ViewModelBase
             DesktopIconVisibilityService.ToggleDesktopIcons();
         });
 
+        AppLogger.Info("[Startup] MainViewModel.LoadSettings 开始");
         // 加载用户设置偏好
         var userSettings = LayoutStorageService.LoadSettings();
         _useRealDesktopCapture = userSettings.UseRealDesktopCapture;
+        AppLogger.Info("[Startup] MainViewModel.LoadSettings 完成");
 
+        AppLogger.Info("[Startup] MainViewModel.LoadSnapshots 开始");
         // 加载历史快照
         var savedList = LayoutStorageService.LoadSnapshots();
+        AppLogger.Info("[Startup] MainViewModel.LoadSnapshots 完成");
         foreach (var item in savedList)
         {
             Snapshots.Add(item);
@@ -280,7 +269,9 @@ public class MainViewModel : ViewModelBase
             SelectedSnapshot = Snapshots[0];
         }
 
+        AppLogger.Info("[Startup] MainViewModel.RefreshStatus 开始");
         RefreshStatus();
+        AppLogger.Info("[Startup] MainViewModel.RefreshStatus 完成");
 
         // 订阅自动隐藏状态变更以实时刷新 UI
         AutoHideCoordinator.StateChanged += () =>
@@ -298,6 +289,8 @@ public class MainViewModel : ViewModelBase
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
             {
                 OnPropertyChanged(nameof(IsSmartLockEnabled));
+                OnPropertyChanged(nameof(IsSmartLockGuarding));
+                OnPropertyChanged(nameof(IsSmartLockPaused));
                 OnPropertyChanged(nameof(SmartLockSummary));
             });
         };
@@ -338,6 +331,7 @@ public class MainViewModel : ViewModelBase
         };
         _statusTimer.Tick += (_, _) => RefreshStatus();
         _statusTimer.Start();
+        AppLogger.Info("[Startup] MainViewModel 构造完成");
     }
 
     public void SyncExternalStates()

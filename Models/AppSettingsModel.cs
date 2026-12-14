@@ -45,6 +45,8 @@ public class AppSettingsModel
     /// </summary>
     public bool SmartLockEnabled { get; set; } = false;
 
+    public int SmartLockSafetySchemaVersion { get; set; }
+
     /// <summary>
     /// 触发摄像头在岗检测的键鼠无操作空闲时间（秒，默认 60 秒）
     /// </summary>

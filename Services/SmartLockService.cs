@@ -47,6 +47,9 @@ public enum SmartLockMonitorPhase
 public sealed class SmartLockRuntimeSnapshot
 {
     public bool IsEnabled { get; init; }
+    public SmartLockProtectionState ProtectionState { get; init; }
+    public DateTime? PauseUntilUtc { get; init; }
+    public TimeSpan? PauseRemaining { get; init; }
     public bool IsSessionLocked { get; init; }
     public bool IsSuspended { get; init; }
     public bool OwnerVerifyEnabled { get; init; }
@@ -167,7 +170,11 @@ public static class SmartLockService
     private static bool _isInitialized;
     private static bool _isShuttingDown;
 
-    private static bool _isEnabled;
+    private static SmartLockProtectionState _protectionState = SmartLockProtectionState.Guarding;
+    private static DateTime? _pauseUntilUtc;
+    private static string? _degradedReason;
+    private static DateTime _lastMonitorLoopTickUtc = DateTime.MinValue;
+    private static long _guardStatusSequence;
     private static int _countdownSeconds = 5;
     private static string _cameraDeviceId = string.Empty;
 
@@ -184,6 +191,7 @@ public static class SmartLockService
     private static SmartLockTimingConfig? _savedCustomTimingConfig;
 
     private const int WakeNoFaceBufferSeconds = 5;
+    private const int CurrentSmartLockSafetySchemaVersion = 2;
 
     /// <summary>
     /// 多屏毛玻璃隐私罩倒计时期间的自动核验轮询间隔（1 秒）
@@ -224,6 +232,14 @@ public static class SmartLockService
         FinalCountdownVerify
     }
 
+    internal enum ProtectionTransitionTrigger
+    {
+        Startup,
+        ManualPause,
+        ManualResume,
+        AutoExpired
+    }
+
     private static bool _isSessionLocked;
     private static bool _isSuspended;
     private static DateTime _lastLockInitiatedUtc = DateTime.MinValue;
@@ -254,7 +270,7 @@ public static class SmartLockService
     private static CancellationTokenSource? _checkCts;
     private static int _interactiveCameraOpCount;
 
-    private static string _liveStatusText = "已停用";
+    private static string _liveStatusText = "守护启动中";
     private static string _lastCheckSummary = "尚未执行检测";
 
     private const int MaxHistoryLogCount = 200;
@@ -289,36 +305,96 @@ public static class SmartLockService
     /// </summary>
     public static event Action<int>? UnreadIntruderDetectedOnUnlock;
 
-    public static bool IsEnabled
-    {
-        get => _isEnabled;
-        set
-        {
-            if (_isEnabled != value)
-            {
-                if (!value && BlockSensitiveActionIfPending("认主核验/倒计时/警戒待验进行中，已阻止直接停用自动锁屏守护"))
-                {
-                    return;
-                }
+    public static bool IsEnabled => IsProtectionActive;
 
-                _isEnabled = value;
-                ApplyState();
-                SaveSettings();
-                string modeDesc = IsOwnerVerificationActive
-                    ? $"认主守护（警戒动键鼠验主: {(_verifyOnInputAfterIdle ? $"{InputAlertIdleSeconds}s" : "关")}，阈值: {_ownerSimilarityThreshold:F2}）"
-                    : "基础在岗检测";
-                string backoffDesc = MaxRecheckBackoffSeconds > 0
-                    ? $"退避上限: {MaxRecheckBackoffSeconds}秒"
-                    : "退避: 关";
-                AddHistoryLog(
-                    value ? "开启守护" : "停用守护",
-                    value ? "#DCFCE7" : "#F1F5F9",
-                    value ? "#15803D" : "#64748B",
-                    value
-                        ? $"已开启智能离席自动锁屏 [{modeDesc}]（空闲首检: {IdleThresholdSeconds}秒，在岗复检: {RecheckIntervalSeconds}秒，{backoffDesc}，缓冲: {_countdownSeconds}秒）"
-                        : "已停用智能离席自动锁屏");
-                StateChanged?.Invoke();
-            }
+    public static bool IsProtectionActive => _protectionState == SmartLockProtectionState.Guarding;
+
+    public static SmartLockProtectionState ProtectionState => _protectionState;
+
+    public static DateTime? PauseUntilUtc => _pauseUntilUtc;
+
+    public static TimeSpan? PauseRemaining => GetPauseRemaining(_hooks.UtcNow());
+
+    public static bool PauseProtection(TimeSpan duration) =>
+        TransitionTo(SmartLockProtectionState.Paused, duration, ProtectionTransitionTrigger.ManualPause);
+
+    public static bool ResumeProtection() =>
+        TransitionTo(SmartLockProtectionState.Guarding, null, ProtectionTransitionTrigger.ManualResume);
+
+    public static SmartLockGuardStatus GetGuardStatus()
+    {
+        DateTime nowUtc = _hooks.UtcNow();
+        DateTime lastMonitorLoopTickUtc = _lastMonitorLoopTickUtc;
+        bool selfCheckPassed = _isInitialized &&
+            !_isShuttingDown &&
+            lastMonitorLoopTickUtc != DateTime.MinValue &&
+            nowUtc >= lastMonitorLoopTickUtc &&
+            nowUtc - lastMonitorLoopTickUtc <= TimeSpan.FromSeconds(SmartLockGuardLimits.MonitorLoopTimeoutSeconds);
+
+        return new SmartLockGuardStatus
+        {
+            Sequence = Interlocked.Increment(ref _guardStatusSequence),
+            HeartbeatUtc = nowUtc,
+            MonitorLoopLastTickUtc = lastMonitorLoopTickUtc,
+            ProcessId = Environment.ProcessId,
+            ProtectionState = _protectionState,
+            PauseUntilUtc = _pauseUntilUtc,
+            SelfCheckPassed = selfCheckPassed,
+            DegradedReason = _degradedReason,
+            ExplicitShutdown = _isShuttingDown
+        };
+    }
+
+    private static TimeSpan? GetPauseRemaining(DateTime nowUtc)
+    {
+        if (_protectionState != SmartLockProtectionState.Paused || !_pauseUntilUtc.HasValue)
+        {
+            return null;
+        }
+
+        TimeSpan remaining = _pauseUntilUtc.Value - nowUtc;
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    /// <summary>
+    /// 启动规范化（安全收敛）：无论旧配置为何值，运行态一律进入 Guarding，暂停不持久化；
+    /// 原 SmartLockEnabled 语义保持不变，仅规范化为开启基线 true，并升级一次性安全架构版本号。
+    /// </summary>
+    internal static void NormalizeSafetySettingsOnStartup(AppSettingsModel settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        settings.SmartLockEnabled = true;
+        settings.SmartLockSafetySchemaVersion = CurrentSmartLockSafetySchemaVersion;
+    }
+
+    /// <summary>
+    /// 依据最近一次摄像头检测结果更新“保护退化”原因；检测成功即清除退化标记，任何失败都只进入退化而非永久关闭。
+    /// </summary>
+    private static void UpdateDegradedReasonFromResult(FaceDetectionResult result)
+    {
+        if (result.IsCanceled) return;
+        if (result.IsSuccess)
+        {
+            _degradedReason = null;
+            return;
+        }
+
+        if (result.IsCameraHardwareMissing)
+        {
+            _degradedReason = "摄像头硬件缺失或已断开，离席检测能力退化";
+        }
+        else if (result.IsCameraObstructed)
+        {
+            _degradedReason = "摄像头画面全黑或被遮挡，离席检测能力退化";
+        }
+        else if (result.IsCameraBusy)
+        {
+            _degradedReason = "摄像头被其他应用独占占用，离席检测暂时不可用";
+        }
+        else
+        {
+            string message = string.IsNullOrWhiteSpace(result.Message) ? "未知检测错误" : result.Message;
+            _degradedReason = $"摄像头检测失败，离席检测能力退化: {message}";
         }
     }
 
@@ -623,7 +699,7 @@ public static class SmartLockService
                 CancelPendingCameraCheck();
                 CancelCountdown("切换认主模式", logCancel: false);
                 ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
-                if (value && _isEnabled && IsOwnerVerificationActive && _hooks.PersistSettingsAndHistoryToDisk)
+                if (value && IsProtectionActive && IsOwnerVerificationActive && _hooks.PersistSettingsAndHistoryToDisk)
                 {
                     FaceOwnerRecognitionService.WarmupSessionsInBackground();
                 }
@@ -794,7 +870,7 @@ public static class SmartLockService
     {
         get
         {
-            if (!_isEnabled || _isSessionLocked || _isSuspended) return false;
+            if (!IsProtectionActive || _isSessionLocked || _isSuspended) return false;
             uint elapsedIdle = SmartLockTimingPolicy.ComputeSafeElapsedSeconds(_hooks.TickCount(), _timing.EffectiveIdleStartTick);
             return _timing.EvaluateAlertWindow(
                 _hooks.UtcNow(),
@@ -906,7 +982,7 @@ public static class SmartLockService
         var cfg = _timing.Config;
         var alertEval = _timing.EvaluateAlertWindow(nowUtc, idleSeconds, ownerActive, _verifyOnInputAfterIdle);
         var recheckEval = _timing.EvaluateRecheckSchedule(ownerActive);
-        bool scheduleActive = _isEnabled && !_isSessionLocked && !_isSuspended && !_isCheckingCamera && !_isCountingDown;
+        bool scheduleActive = IsProtectionActive && !_isSessionLocked && !_isSuspended && !_isCheckingCamera && !_isCountingDown;
         var etaEval = _timing.ComputeNextCheckEta(idleMs, nowUtc, scheduleActive);
         var notices = SmartLockTimingPolicy.ValidateRelations(cfg, _ownerVerifyEnabled, _verifyOnInputAfterIdle);
 
@@ -923,7 +999,10 @@ public static class SmartLockService
 
         return new SmartLockRuntimeSnapshot
         {
-            IsEnabled = _isEnabled,
+            IsEnabled = IsProtectionActive,
+            ProtectionState = _protectionState,
+            PauseUntilUtc = _pauseUntilUtc,
+            PauseRemaining = GetPauseRemaining(nowUtc),
             IsSessionLocked = _isSessionLocked,
             IsSuspended = _isSuspended,
             OwnerVerifyEnabled = _ownerVerifyEnabled,
@@ -1020,6 +1099,9 @@ public static class SmartLockService
         CloseCountdownBanner();
 
         _hooks = hooks;
+        _degradedReason = null;
+        NormalizeSafetySettingsOnStartup(settings);
+        _isInitialized = true;
         _isShuttingDown = false;
         _isSessionLocked = _hooks.QueryIsSessionLocked() == true;
         _isSuspended = false;
@@ -1046,7 +1128,6 @@ public static class SmartLockService
             Interlocked.Increment(ref _logVersion);
         }
 
-        _isEnabled = settings.SmartLockEnabled;
         _countdownSeconds = Math.Clamp(settings.SmartLockCountdownSeconds, 0, 60);
         _cameraDeviceId = settings.SmartLockCameraDeviceId ?? string.Empty;
         _ownerVerifyEnabled = settings.SmartLockOwnerVerifyEnabled;
@@ -1062,7 +1143,7 @@ public static class SmartLockService
         var loadedCfg = BuildTimingConfigFromSettings(settings);
         _timing.ResetAll(loadedCfg, _hooks.TickCount(), TryPeekSystemInputTick());
         _savedCustomTimingConfig = BuildSavedCustomTimingFromSettings(settings, loadedCfg);
-        UpdateLiveStatusText(0);
+        TransitionTo(SmartLockProtectionState.Guarding, null, ProtectionTransitionTrigger.Startup);
     }
 
     internal static void RestoreProductionHooks()
@@ -1080,7 +1161,7 @@ public static class SmartLockService
         {
             _timing.ClearOwnerTrustAndBackoff();
         }
-        else if (_isEnabled && _hooks.PersistSettingsAndHistoryToDisk)
+        else if (IsProtectionActive && _hooks.PersistSettingsAndHistoryToDisk)
         {
             FaceOwnerRecognitionService.WarmupSessionsInBackground();
         }
@@ -1121,8 +1202,8 @@ public static class SmartLockService
         if (_isInitialized) return;
         _isInitialized = true;
         _isShuttingDown = false;
+        NormalizeSafetySettingsOnStartup(settings);
 
-        _isEnabled = settings.SmartLockEnabled;
         _countdownSeconds = Math.Clamp(settings.SmartLockCountdownSeconds, 0, 60);
         _cameraDeviceId = settings.SmartLockCameraDeviceId ?? string.Empty;
 
@@ -1157,7 +1238,8 @@ public static class SmartLockService
         };
         _monitorTimer.Tick += OnMonitorTimerTick;
 
-        ApplyState();
+        TransitionTo(SmartLockProtectionState.Guarding, null, ProtectionTransitionTrigger.Startup);
+        SaveSettings();
     }
 
     public static void Shutdown()
@@ -1376,7 +1458,7 @@ public static class SmartLockService
             CancelPendingCameraCheck();
             _hooks.ForceCloseCurtainImmediate();
             ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
-            if (_isEnabled)
+            if (IsProtectionActive)
             {
                 AddHistoryLog("解锁恢复", "#EFF6FF", "#1D4ED8", "检测到用户解锁屏幕，空闲计时与复检退避已归零重新开始");
             }
@@ -1497,7 +1579,7 @@ public static class SmartLockService
             _isSuspended = false;
             CancelPendingCameraCheck();
             ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
-            if (!_isSessionLocked && _isEnabled)
+            if (!_isSessionLocked && IsProtectionActive)
             {
                 AddHistoryLog("唤醒恢复", "#EFF6FF", "#1D4ED8", "检测到电脑从睡眠唤醒，已重置空闲计时与复检退避等待硬件就绪");
             }
@@ -1506,27 +1588,150 @@ public static class SmartLockService
         }
     }
 
-    private static void ApplyState()
+    /// <summary>
+    /// 两态状态机唯一迁移合法性判定（纯函数，便于对全部非法迁移组合做矩阵回归）：
+    /// 关闭中拒绝一切；启动只进入 Guarding；暂停只能是带时长的手动命令且认主待验时拒绝；
+    /// 手动恢复恒合法（幂等由调用方处理）；到期恢复仅允许从已到期的 Paused 迁移。
+    /// </summary>
+    internal static bool ValidateProtectionTransition(
+        SmartLockProtectionState currentState,
+        SmartLockProtectionState targetState,
+        TimeSpan? pauseDuration,
+        ProtectionTransitionTrigger trigger,
+        DateTime nowUtc,
+        DateTime? pauseUntilUtc,
+        bool isShuttingDown,
+        bool isSensitiveActionPending)
     {
+        if (isShuttingDown) return false;
+        if (targetState != SmartLockProtectionState.Guarding && targetState != SmartLockProtectionState.Paused)
+        {
+            return false;
+        }
+
+        if (trigger == ProtectionTransitionTrigger.Startup)
+        {
+            return targetState == SmartLockProtectionState.Guarding;
+        }
+
+        if (targetState == SmartLockProtectionState.Paused)
+        {
+            if (trigger != ProtectionTransitionTrigger.ManualPause || !pauseDuration.HasValue)
+            {
+                return false;
+            }
+
+            return !isSensitiveActionPending;
+        }
+
+        if (trigger == ProtectionTransitionTrigger.ManualResume) return true;
+        if (trigger != ProtectionTransitionTrigger.AutoExpired) return false;
+
+        return currentState == SmartLockProtectionState.Paused &&
+               (!pauseUntilUtc.HasValue || nowUtc >= pauseUntilUtc.Value);
+    }
+
+    private static bool TransitionTo(
+        SmartLockProtectionState targetState,
+        TimeSpan? pauseDuration,
+        ProtectionTransitionTrigger trigger)
+    {
+        if (!_isShuttingDown &&
+            targetState == SmartLockProtectionState.Guarding &&
+            trigger == ProtectionTransitionTrigger.ManualResume &&
+            IsProtectionActive)
+        {
+            // 已处于守护时的重复手动恢复：幂等成功，不产生副作用与审计噪声
+            return true;
+        }
+
+        DateTime nowUtc = _hooks.UtcNow();
+        bool sensitiveActionPending = IsOwnerVerificationPending;
+        if (!ValidateProtectionTransition(
+                _protectionState,
+                targetState,
+                pauseDuration,
+                trigger,
+                nowUtc,
+                _pauseUntilUtc,
+                _isShuttingDown,
+                sensitiveActionPending))
+        {
+            // 认主待验期间的暂停必须保留防绕过副作用：写审计日志并立即拉起静默验主
+            if (!_isShuttingDown &&
+                targetState == SmartLockProtectionState.Paused &&
+                trigger == ProtectionTransitionTrigger.ManualPause &&
+                pauseDuration.HasValue &&
+                sensitiveActionPending)
+            {
+                BlockSensitiveActionIfPending("认主核验/倒计时/警戒待验进行中，已阻止暂停自动锁屏守护");
+            }
+            return false;
+        }
+
         CancelPendingCameraCheck();
-        CancelCountdown("配置状态变更", logCancel: false);
+        CancelCountdown("保护状态迁移", logCancel: false);
         ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
 
-        if (_isEnabled)
+        TimeSpan clampedPause = TimeSpan.Zero;
+        if (targetState == SmartLockProtectionState.Paused)
+        {
+            double clampedMinutes = Math.Clamp(
+                pauseDuration.GetValueOrDefault().TotalMinutes,
+                SmartLockGuardLimits.MinPauseMinutes,
+                SmartLockGuardLimits.MaxPauseMinutes);
+            clampedPause = TimeSpan.FromMinutes(clampedMinutes);
+        }
+
+        _protectionState = targetState;
+        _pauseUntilUtc = targetState == SmartLockProtectionState.Paused
+            ? nowUtc.Add(clampedPause)
+            : null;
+        if (trigger == ProtectionTransitionTrigger.Startup)
+        {
+            _lastMonitorLoopTickUtc = nowUtc;
+            _degradedReason = null;
+        }
+
+        ApplyState();
+
+        string category = trigger == ProtectionTransitionTrigger.ManualPause
+            ? "暂停守护"
+            : trigger == ProtectionTransitionTrigger.Startup ? "启动守护" : "恢复守护";
+        string detail = trigger switch
+        {
+            ProtectionTransitionTrigger.ManualPause =>
+                $"已暂停智能离席自动锁屏 {clampedPause.TotalMinutes:0.##} 分钟，将于 {_pauseUntilUtc.GetValueOrDefault().ToLocalTime():yyyy-MM-dd HH:mm:ss} 自动恢复",
+            ProtectionTransitionTrigger.ManualResume => "已手动恢复智能离席自动锁屏守护",
+            ProtectionTransitionTrigger.AutoExpired => "暂停时限已到期，已自动恢复智能离席自动锁屏守护",
+            _ => "已启动智能离席自动锁屏守护"
+        };
+        AddHistoryLog(
+            category,
+            trigger == ProtectionTransitionTrigger.ManualPause ? "#FEF3C7" : "#DCFCE7",
+            trigger == ProtectionTransitionTrigger.ManualPause ? "#B45309" : "#15803D",
+            detail);
+        AppLogger.Info($"[SmartLock] {detail}");
+        StateChanged?.Invoke();
+        return true;
+    }
+
+    private static void ApplyState()
+    {
+        _monitorTimer?.Start();
+        if (IsProtectionActive)
         {
             if (IsOwnerVerificationActive && _hooks.PersistSettingsAndHistoryToDisk)
             {
                 FaceOwnerRecognitionService.WarmupSessionsInBackground();
             }
-            _monitorTimer?.Start();
             UpdateLiveStatusText(0);
             AppLogger.Info($"[SmartLock] 智能离席锁屏已启用 (认主={IsOwnerVerificationActive}, 警戒={InputAlertIdleSeconds}s, 首检={IdleThresholdSeconds}s, 复检={RecheckIntervalSeconds}s, 退避上限={MaxRecheckBackoffSeconds}s, 倒计时={_countdownSeconds}s)");
         }
         else
         {
-            _monitorTimer?.Stop();
-            _liveStatusText = "已停用";
-            AppLogger.Info("[SmartLock] 智能离席锁屏已停用");
+            UpdateLiveStatusText(0);
+            AppLogger.Info($"[SmartLock] 智能离席锁屏已限时暂停至 {_pauseUntilUtc.GetValueOrDefault().ToLocalTime():yyyy-MM-dd HH:mm:ss}");
         }
     }
 
@@ -1539,7 +1744,23 @@ public static class SmartLockService
     {
         try
         {
-            if (_isShuttingDown || !_isEnabled || _isSuspended) return;
+            DateTime nowUtc = _hooks.UtcNow();
+            _lastMonitorLoopTickUtc = nowUtc;
+            if (_isShuttingDown || _isSuspended) return;
+            if (_protectionState == SmartLockProtectionState.Paused)
+            {
+                if (_pauseUntilUtc.HasValue && nowUtc < _pauseUntilUtc.Value)
+                {
+                    UpdateStatusAndNotifyIfChanged(0);
+                    return;
+                }
+
+                if (!TransitionTo(SmartLockProtectionState.Guarding, null, ProtectionTransitionTrigger.AutoExpired))
+                {
+                    return;
+                }
+            }
+            if (!IsProtectionActive) return;
             if (SyncRealSessionLockState(forceQuery: false)) return;
 
             bool ownerMode = IsOwnerVerificationActive;
@@ -1752,7 +1973,7 @@ public static class SmartLockService
     /// </summary>
     private static async Task RunWakeInputOwnerVerificationAsync(uint idleSecondsBeforeInput)
     {
-        if (_isShuttingDown || _isCheckingCamera || !_isEnabled || _isSessionLocked || _isSuspended) return;
+        if (_isShuttingDown || _isCheckingCamera || !IsProtectionActive || _isSessionLocked || _isSuspended) return;
 
         long myGen = _operationGeneration;
         long checkId = ++_activeCheckId;
@@ -1776,7 +1997,7 @@ public static class SmartLockService
                 ownerSimilarityThreshold: _ownerSimilarityThreshold,
                 captureStrangerEvidence: _intruderCaptureEnabled);
 
-            if (_isShuttingDown || myGen != _operationGeneration || !_isEnabled || _isSessionLocked || _isSuspended)
+            if (_isShuttingDown || myGen != _operationGeneration || !IsProtectionActive || _isSessionLocked || _isSuspended)
             {
                 return;
             }
@@ -1785,6 +2006,8 @@ public static class SmartLockService
             {
                 return;
             }
+
+            UpdateDegradedReasonFromResult(result);
 
             if (!result.IsSuccess)
             {
@@ -1910,7 +2133,10 @@ public static class SmartLockService
         catch (Exception ex)
         {
             AppLogger.Warn("[SmartLock] 空闲后动键鼠即时验主异常", ex);
-            ResetEffectiveIdleBaseline();
+            if (!_isShuttingDown && myGen == _operationGeneration && IsProtectionActive && !_isSessionLocked && !_isSuspended)
+            {
+                ResetEffectiveIdleBaseline();
+            }
         }
         finally
         {
@@ -1938,6 +2164,7 @@ public static class SmartLockService
         bool ownerMode,
         string message)
     {
+        _degradedReason = $"摄像头不可用，离席检测能力退化: {message}";
         _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 摄像头未就绪，进入安全核验: {message}";
         if (_countdownSeconds <= 0)
         {
@@ -1959,7 +2186,7 @@ public static class SmartLockService
     /// </summary>
     private static async Task RunScheduledCameraCheckAsync()
     {
-        if (_isShuttingDown || _isCheckingCamera || !_isEnabled || _isSessionLocked || _isSuspended) return;
+        if (_isShuttingDown || _isCheckingCamera || !IsProtectionActive || _isSessionLocked || _isSuspended) return;
 
         bool ownerMode = IsOwnerVerificationActive;
         long myGen = _operationGeneration;
@@ -1985,7 +2212,7 @@ public static class SmartLockService
                 ownerSimilarityThreshold: _ownerSimilarityThreshold,
                 captureStrangerEvidence: ownerMode && _intruderCaptureEnabled);
 
-            if (_isShuttingDown || myGen != _operationGeneration || !_isEnabled || _isSessionLocked || _isSuspended)
+            if (_isShuttingDown || myGen != _operationGeneration || !IsProtectionActive || _isSessionLocked || _isSuspended)
             {
                 return;
             }
@@ -2008,6 +2235,8 @@ public static class SmartLockService
             {
                 return;
             }
+
+            UpdateDegradedReasonFromResult(result);
 
             if (!result.IsSuccess)
             {
@@ -2201,10 +2430,13 @@ public static class SmartLockService
         catch (Exception ex)
         {
             AppLogger.Warn("[SmartLock] 定时摄像头在岗抽检异常", ex);
-            HandleScheduledCameraFailureSafety(
-                PeekEffectiveIdleSeconds(),
-                ownerMode,
-                $"摄像头巡检未预期异常: {ex.Message}");
+            if (!_isShuttingDown && myGen == _operationGeneration && IsProtectionActive && !_isSessionLocked && !_isSuspended)
+            {
+                HandleScheduledCameraFailureSafety(
+                    PeekEffectiveIdleSeconds(),
+                    ownerMode,
+                    $"摄像头巡检未预期异常: {ex.Message}");
+            }
         }
         finally
         {
@@ -2228,7 +2460,7 @@ public static class SmartLockService
     /// </summary>
     private static async Task VerifyOwnerDuringCountdownAsync(string triggerSource)
     {
-        if (_isShuttingDown || _isCheckingCamera || !_isCountingDown || !_isEnabled || _isSessionLocked || _isSuspended) return;
+        if (_isShuttingDown || _isCheckingCamera || !_isCountingDown || !IsProtectionActive || _isSessionLocked || _isSuspended) return;
 
         long myGen = _operationGeneration;
         long checkId = ++_activeCheckId;
@@ -2252,12 +2484,14 @@ public static class SmartLockService
                 ownerSimilarityThreshold: _ownerSimilarityThreshold,
                 captureStrangerEvidence: _intruderCaptureEnabled);
 
-            if (_isShuttingDown || myGen != _operationGeneration || !_isCountingDown || !_isEnabled || _isSessionLocked || _isSuspended)
+            if (_isShuttingDown || myGen != _operationGeneration || !_isCountingDown || !IsProtectionActive || _isSessionLocked || _isSuspended)
             {
                 return;
             }
 
             if (result.IsCanceled) return;
+
+            UpdateDegradedReasonFromResult(result);
 
             if (result.IsSuccess && result.IsOwnerMatched)
             {
@@ -2330,7 +2564,7 @@ public static class SmartLockService
         catch (Exception ex)
         {
             AppLogger.Warn("[SmartLock] 倒计时期间认主核验异常", ex);
-            if (_isCountingDown && !_isShuttingDown && myGen == _operationGeneration && _isEnabled && !_isSessionLocked && !_isSuspended)
+            if (_isCountingDown && !_isShuttingDown && myGen == _operationGeneration && IsProtectionActive && !_isSessionLocked && !_isSuspended)
             {
                 int remain = (int)Math.Ceiling((_countdownDeadlineUtc - _hooks.UtcNow()).TotalSeconds);
                 if (remain > 0)
@@ -2385,7 +2619,7 @@ public static class SmartLockService
     /// </summary>
     private static async Task FinalVerifyAndLockAsync(uint idleSeconds)
     {
-        if (_isShuttingDown || _isCheckingCamera || !_isEnabled || _isSessionLocked || _isSuspended) return;
+        if (_isShuttingDown || _isCheckingCamera || !IsProtectionActive || _isSessionLocked || _isSuspended) return;
 
         bool requireOwner = _countdownRequiresOwner && IsOwnerVerificationActive;
         long myGen = _operationGeneration;
@@ -2412,7 +2646,7 @@ public static class SmartLockService
                 ownerSimilarityThreshold: _ownerSimilarityThreshold,
                 captureStrangerEvidence: requireOwner && _intruderCaptureEnabled);
 
-            if (_isShuttingDown || myGen != _operationGeneration || !_isCountingDown || !_isEnabled || _isSessionLocked || _isSuspended)
+            if (_isShuttingDown || myGen != _operationGeneration || !_isCountingDown || !IsProtectionActive || _isSessionLocked || _isSuspended)
             {
                 return;
             }
@@ -2434,6 +2668,8 @@ public static class SmartLockService
                 CancelCountdown("终检被取消，退出本次倒计时", logCancel: false);
                 return;
             }
+
+            UpdateDegradedReasonFromResult(result);
 
             if (requireOwner)
             {
@@ -2527,7 +2763,7 @@ public static class SmartLockService
         catch (Exception ex)
         {
             AppLogger.Warn("[SmartLock] 倒计时终检异常，按既定流程执行锁屏", ex);
-            if (!_isShuttingDown && myGen == _operationGeneration && _isEnabled && !_isSessionLocked && !_isSuspended)
+            if (!_isShuttingDown && myGen == _operationGeneration && IsProtectionActive && !_isSessionLocked && !_isSuspended)
             {
                 var flushed = FlushPendingStrangerEvidenceAndLogIfAny();
                 if (!flushed.HadPending)
@@ -2567,7 +2803,7 @@ public static class SmartLockService
     /// </summary>
     private static async Task RunCurtainCountdownAutoVerifyAsync(uint initialIdleSeconds)
     {
-        if (_isShuttingDown || _isCheckingCamera || !_isCountingDown || !_isEnabled || _isSessionLocked || _isSuspended) return;
+        if (_isShuttingDown || _isCheckingCamera || !_isCountingDown || !IsProtectionActive || _isSessionLocked || _isSuspended) return;
 
         bool requireOwner = _countdownRequiresOwner && IsOwnerVerificationActive;
         long myGen = _operationGeneration;
@@ -2596,7 +2832,7 @@ public static class SmartLockService
                 onSampleEvaluated: update => HandleCurtainAutoPollUpdate(myGen, requireOwner, update),
                 cancellationToken: cts.Token);
 
-            if (_isShuttingDown || myGen != _operationGeneration || !_isCountingDown || !_isEnabled || _isSessionLocked || _isSuspended)
+            if (_isShuttingDown || myGen != _operationGeneration || !_isCountingDown || !IsProtectionActive || _isSessionLocked || _isSuspended)
             {
                 return;
             }
@@ -2752,7 +2988,7 @@ public static class SmartLockService
         catch (Exception ex)
         {
             AppLogger.Warn("[SmartLock] 隐私罩每秒自动核验异常，回退标准倒计时", ex);
-            if (!_isShuttingDown && myGen == _operationGeneration && _isCountingDown && _isEnabled && !_isSessionLocked && !_isSuspended &&
+            if (!_isShuttingDown && myGen == _operationGeneration && _isCountingDown && IsProtectionActive && !_isSessionLocked && !_isSuspended &&
                 _hooks.UtcNow() >= _countdownDeadlineUtc)
             {
                 var flushed = FlushPendingStrangerEvidenceAndLogIfAny();
@@ -2796,7 +3032,7 @@ public static class SmartLockService
     {
         _hooks.DispatchToUi(() =>
         {
-            if (_isShuttingDown || expectedGen != _operationGeneration || !_isCountingDown || !_isEnabled || _isSessionLocked || _isSuspended)
+            if (_isShuttingDown || expectedGen != _operationGeneration || !_isCountingDown || !IsProtectionActive || _isSessionLocked || _isSuspended)
             {
                 return;
             }
@@ -3228,9 +3464,14 @@ public static class SmartLockService
 
     private static void UpdateLiveStatusText(uint idleSeconds)
     {
-        if (!_isEnabled)
+        if (_protectionState == SmartLockProtectionState.Paused)
         {
-            _liveStatusText = "已停用";
+            TimeSpan remaining = GetPauseRemaining(_hooks.UtcNow()) ?? TimeSpan.Zero;
+            string remainingText = $"{(int)remaining.TotalHours:00}:{remaining.Minutes:00}:{remaining.Seconds:00}";
+            string resumeAtLocal = _pauseUntilUtc.HasValue
+                ? _pauseUntilUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+                : "未知";
+            _liveStatusText = $"⏸️ 守护已暂停 · 剩余 {remainingText} · 将于 {resumeAtLocal}（本地时间）自动恢复";
             return;
         }
 
@@ -3400,7 +3641,8 @@ public static class SmartLockService
         {
             var settings = LayoutStorageService.LoadSettings();
             var timingCfg = _timing.Config;
-            settings.SmartLockEnabled = _isEnabled;
+            settings.SmartLockEnabled = true;
+            settings.SmartLockSafetySchemaVersion = CurrentSmartLockSafetySchemaVersion;
             settings.SmartLockIdleSeconds = timingCfg.IdleThresholdSeconds;
             settings.SmartLockRecheckSeconds = timingCfg.RecheckIntervalSeconds;
             settings.SmartLockMaxRecheckBackoffSeconds = timingCfg.MaxRecheckBackoffSeconds;
