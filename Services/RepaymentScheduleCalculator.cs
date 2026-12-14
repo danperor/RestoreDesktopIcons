@@ -1,3 +1,4 @@
+using System.Text;
 using RestoreDesktopIcons.Models;
 
 namespace RestoreDesktopIcons.Services;
@@ -144,5 +145,104 @@ public static class RepaymentScheduleCalculator
         {
             store.CycleStates.Remove(k);
         }
+    }
+
+    /// <summary>
+    /// 计算信用守护全部启用项中下一次严格晚于 now 的最早唤醒时刻（供 DesktopAlarmScheduler 精准预约单闹钟）
+    /// </summary>
+    public static DateTime? ComputeNextWakeTime(RepaymentStoreModel store, DateTime now)
+    {
+        if (store?.Items == null || store.Items.Count == 0)
+            return null;
+
+        DateOnly today = DateOnly.FromDateTime(now);
+        DateTime? earliest = null;
+
+        void Consider(DateTime candidate)
+        {
+            if (candidate > now && (!earliest.HasValue || candidate < earliest.Value))
+            {
+                earliest = candidate;
+            }
+        }
+
+        foreach (var item in store.Items)
+        {
+            if (!item.IsEnabled) continue;
+
+            int hour = Math.Clamp(item.ReminderHour, 0, 23);
+            int minute = Math.Clamp(item.ReminderMinute, 0, 59);
+
+            var todayMatch = EvaluateDate(item, today);
+            if (todayMatch != null)
+            {
+                string key = BuildCycleStateKey(item.Id, todayMatch.CycleKey);
+                store.CycleStates.TryGetValue(key, out var state);
+
+                if (state?.PaidForCycle != true)
+                {
+                    bool dismissed = (todayMatch.Stage == RepaymentReminderStage.DayBefore && state?.DayBeforeDismissed == true) ||
+                                     (todayMatch.Stage == RepaymentReminderStage.DueDay && state?.DueDayDismissed == true);
+
+                    if (!dismissed)
+                    {
+                        DateTime todayStart = now.Date.AddHours(hour).AddMinutes(minute);
+                        if (todayStart > now)
+                        {
+                            Consider(todayStart);
+                        }
+                        else if (state?.SnoozeUntil is DateTime snoozeUntil &&
+                                 state.SnoozedStage == todayMatch.Stage &&
+                                 snoozeUntil > now)
+                        {
+                            Consider(snoozeUntil);
+                        }
+                    }
+
+                    // 跨零点自动校时：当日命中提前预告或还款日且尚未还清时，预约次日 00:00:00，
+                    // 确保过零点后自动隐藏已过期的「今天记得哦」或切换「明日小预告」阶段
+                    Consider(now.Date.AddDays(1));
+                }
+            }
+
+            // 同步预约下一账期“提前一天”或“当天”的首次触发时刻，确保跨零点或次日按时唤醒
+            for (int offset = 1; offset <= 65; offset++)
+            {
+                DateOnly day = today.AddDays(offset);
+                var futureMatch = EvaluateDate(item, day);
+                if (futureMatch == null) continue;
+
+                string futureKey = BuildCycleStateKey(item.Id, futureMatch.CycleKey);
+                if (store.CycleStates.TryGetValue(futureKey, out var futureState) && futureState.PaidForCycle)
+                    continue;
+
+                DateTime wakeAt = day.ToDateTime(new TimeOnly(hour, minute));
+                Consider(wakeAt);
+                break;
+            }
+        }
+
+        return earliest;
+    }
+
+    /// <summary>
+    /// 生成信用提醒卡片快照指纹（防止重复重建卡片打断交互菜单）
+    /// </summary>
+    public static string ComputeCardsFingerprint(IReadOnlyList<RepaymentAlertCardModel> cards)
+    {
+        const char fieldSep = '\u001F';
+        const char recordSep = '\u001E';
+        var sb = new StringBuilder(128);
+        foreach (var c in cards)
+        {
+            sb.Append(c.ItemId).Append(fieldSep)
+              .Append(c.Name).Append(fieldSep)
+              .Append(c.Note).Append(fieldSep)
+              .Append((int)c.Stage).Append(fieldSep)
+              .Append(c.CycleKey).Append(fieldSep)
+              .Append(c.DueDate.DayNumber).Append(fieldSep)
+              .Append(c.IsPreview ? '1' : '0').Append(recordSep);
+        }
+        return sb.ToString();
     }
 }

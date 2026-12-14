@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Runtime.Versioning;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -12,7 +13,8 @@ using WpfMenuItem = System.Windows.Controls.MenuItem;
 
 namespace RestoreDesktopIcons.Views;
 
-public partial class RepaymentFloatingWidget : Window
+[SupportedOSPlatform("windows6.0.6000")]
+public partial class RepaymentFloatingWidget : Window, IAdaptiveFloatingWidget
 {
     private readonly ObservableCollection<RepaymentAlertCardModel> _cards = [];
 
@@ -23,6 +25,21 @@ public partial class RepaymentFloatingWidget : Window
     {
         InitializeComponent();
         CardsItemsControl.ItemsSource = _cards;
+        SizeChanged += (_, _) =>
+        {
+            if (IsVisible)
+            {
+                FloatingWidgetHostCoordinator.NotifyWidgetSizeChanged(FloatingWidgetHostCoordinator.CreditGuardKey);
+            }
+        };
+    }
+
+    public void ApplyAdaptiveCardsMaxHeight(double maxHeight)
+    {
+        if (CardsScrollViewer != null && Math.Abs(CardsScrollViewer.MaxHeight - maxHeight) >= 1.0)
+        {
+            CardsScrollViewer.MaxHeight = maxHeight;
+        }
     }
 
     public void UpdateCards(IReadOnlyList<RepaymentAlertCardModel> cards)
@@ -37,29 +54,16 @@ public partial class RepaymentFloatingWidget : Window
         TxtCountBadge.Text = $"{_cards.Count} 项小备忘";
 
         if (_cards.Count == 0)
-            Hide();
+        {
+            RepaymentReminderService.ClearPreviewState();
+            FloatingWidgetHostCoordinator.HideWidget(FloatingWidgetHostCoordinator.CreditGuardKey, this);
+        }
     }
 
-    public void EnsurePositionInsideWorkArea()
+    public void ClearPreviewCards()
     {
-        var workArea = SystemParameters.WorkArea;
-        var (savedLeft, savedTop) = RepaymentReminderService.GetSavedWidgetPosition();
-
-        double targetWidth = Width;
-        double estHeight = Math.Min(540, 80 + Math.Max(1, _cards.Count) * 120);
-
-        if (savedLeft.HasValue && savedTop.HasValue)
-        {
-            double clampedLeft = Math.Clamp(savedLeft.Value, workArea.Left, Math.Max(workArea.Left, workArea.Right - targetWidth));
-            double clampedTop = Math.Clamp(savedTop.Value, workArea.Top, Math.Max(workArea.Top, workArea.Bottom - estHeight));
-            Left = clampedLeft;
-            Top = clampedTop;
-        }
-        else
-        {
-            Left = Math.Max(workArea.Left, workArea.Right - targetWidth - 16);
-            Top = Math.Max(workArea.Top, workArea.Bottom - estHeight - 16);
-        }
+        _cards.Clear();
+        IsPreviewMode = false;
     }
 
     protected override void OnClosing(CancelEventArgs e)
@@ -67,7 +71,9 @@ public partial class RepaymentFloatingWidget : Window
         if (!AllowClose)
         {
             e.Cancel = true;
-            Hide();
+            IsPreviewMode = false;
+            RepaymentReminderService.ClearPreviewState();
+            FloatingWidgetHostCoordinator.HideWidget(FloatingWidgetHostCoordinator.CreditGuardKey, this);
             return;
         }
         base.OnClosing(e);
@@ -76,15 +82,64 @@ public partial class RepaymentFloatingWidget : Window
     private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ButtonState != MouseButtonState.Pressed) return;
-        DragMove();
-        RepaymentReminderService.SaveWidgetPosition(Left, Top);
+
+        if (e.ClickCount == 2)
+        {
+            ResetDockPosition();
+            return;
+        }
+
+        double startLeft = Left;
+        double startTop = Top;
+        FloatingWidgetHostCoordinator.BeginUserDrag(FloatingWidgetHostCoordinator.CreditGuardKey);
+        try
+        {
+            DragMove();
+        }
+        finally
+        {
+            bool moved = Math.Abs(Left - startLeft) > 3 || Math.Abs(Top - startTop) > 3;
+            if (moved)
+            {
+                FloatingWidgetHostCoordinator.EndUserDrag(
+                    FloatingWidgetHostCoordinator.CreditGuardKey,
+                    Left,
+                    Top,
+                    out bool snappedToDefault);
+
+                if (snappedToDefault)
+                    RepaymentReminderService.SaveWidgetPosition(null, null);
+                else
+                    RepaymentReminderService.SaveWidgetPosition(Left, Top);
+            }
+            else
+            {
+                FloatingWidgetHostCoordinator.EndUserDrag(
+                    FloatingWidgetHostCoordinator.CreditGuardKey,
+                    null,
+                    null,
+                    out _);
+            }
+        }
+    }
+
+    private void MenuResetPosition_Click(object sender, RoutedEventArgs e)
+    {
+        ResetDockPosition();
+    }
+
+    private static void ResetDockPosition()
+    {
+        RepaymentReminderService.SaveWidgetPosition(null, null);
+        FloatingWidgetHostCoordinator.ResetPreferredPosition(FloatingWidgetHostCoordinator.CreditGuardKey);
     }
 
     private void BtnClosePreview_Click(object sender, RoutedEventArgs e)
     {
         _cards.Clear();
         IsPreviewMode = false;
-        Hide();
+        RepaymentReminderService.ClearPreviewState();
+        FloatingWidgetHostCoordinator.HideWidget(FloatingWidgetHostCoordinator.CreditGuardKey, this);
     }
 
     private void BtnSnooze_Click(object sender, RoutedEventArgs e)
@@ -154,7 +209,8 @@ public partial class RepaymentFloatingWidget : Window
         if (_cards.Count == 0)
         {
             IsPreviewMode = false;
-            Hide();
+            RepaymentReminderService.ClearPreviewState();
+            FloatingWidgetHostCoordinator.HideWidget(FloatingWidgetHostCoordinator.CreditGuardKey, this);
         }
     }
 }

@@ -23,6 +23,9 @@ public static class TrayIconService
     private static ToolStripMenuItem? _delayMenu;
     private static ToolStripMenuItem? _autoStartupItem;
     private static ToolStripMenuItem? _wakeSnoozedItem;
+    private static ToolStripMenuItem? _todoQuickAddItem;
+    private static ToolStripMenuItem? _todoManageItem;
+    private static ToolStripMenuItem? _todoPeekItem;
     private static System.Windows.Window? _mainWindow;
     private static bool _balloonOpensIntruderTab;
 
@@ -41,6 +44,28 @@ public static class TrayIconService
             Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold)
         };
         _contextMenu.Items.Add(showMainItem);
+
+        // 1.0 随手备忘守护（高频入口：快速记一笔 + 管理 + 一键唤出浮窗）
+        _todoQuickAddItem = new ToolStripMenuItem("⚡ 快速记一笔...", null, (_, _) =>
+        {
+            TodoReminderService.OpenQuickAddWindow();
+        });
+        _contextMenu.Items.Add(_todoQuickAddItem);
+
+        _todoManageItem = new ToolStripMenuItem("📝 随手备忘守护...", null, (_, _) =>
+        {
+            TodoReminderService.OpenConfigWindow();
+        });
+        _contextMenu.Items.Add(_todoManageItem);
+
+        _todoPeekItem = new ToolStripMenuItem("📌 唤出待办备忘浮窗", null, (_, _) =>
+        {
+            TodoReminderService.ShowManualPeekWidget();
+        })
+        {
+            Visible = false
+        };
+        _contextMenu.Items.Add(_todoPeekItem);
 
         // 1.1 智能离席锁屏（独立子界面入口 + 快捷开关）
         _smartLockConfigItem = new ToolStripMenuItem("🔒 智能离席锁屏配置...", null, (_, _) =>
@@ -61,7 +86,7 @@ public static class TrayIconService
         {
             RepaymentReminderService.OpenConfigWindow();
         }));
-        _wakeSnoozedItem = new ToolStripMenuItem("☕ 唤起延后中的备忘", null, (_, _) =>
+        _wakeSnoozedItem = new ToolStripMenuItem("☕ 唤起延后中的信用备忘", null, (_, _) =>
         {
             RepaymentReminderService.WakeSnoozedItems();
         })
@@ -203,6 +228,7 @@ public static class TrayIconService
         SmartLockService.UnreadIntruderDetectedOnUnlock += OnUnreadIntruderDetectedOnUnlock;
         IntruderEvidenceService.EvidenceChanged += OnIntruderEvidenceChanged;
         RepaymentReminderService.StateChanged += UpdateMenuStates;
+        TodoReminderService.StateChanged += UpdateMenuStates;
         UpdateMenuStates();
 
         AppLogger.Info("[Tray] 系统托盘图标服务初始化完成");
@@ -313,7 +339,33 @@ public static class TrayIconService
         {
             int snoozedCount = RepaymentReminderService.GetSnoozedCount();
             _wakeSnoozedItem.Visible = snoozedCount > 0;
-            _wakeSnoozedItem.Text = $"☕ 唤起延后中的备忘 ({snoozedCount})";
+            _wakeSnoozedItem.Text = $"☕ 唤起延后中的信用备忘 ({snoozedCount})";
+        }
+
+        if (_todoQuickAddItem != null)
+        {
+            var (hotkeyEnabled, _, _, hotkeyDisplay) = TodoReminderService.GetHotkeySettings();
+            _todoQuickAddItem.Text = hotkeyEnabled && GlobalHotkeyService.IsRegistered
+                ? $"⚡ 快速记一笔... ({hotkeyDisplay})"
+                : "⚡ 快速记一笔...";
+        }
+
+        int activeTodoCount = TodoReminderService.GetActiveCount();
+        int dueTodoCount = TodoReminderService.GetDueCount();
+
+        if (_todoManageItem != null)
+        {
+            _todoManageItem.Text = dueTodoCount > 0
+                ? $"📝 随手备忘守护 (🔔 {dueTodoCount} 到期 / 共 {activeTodoCount})..."
+                : (activeTodoCount > 0
+                    ? $"📝 随手备忘守护 ({activeTodoCount})..."
+                    : "📝 随手备忘守护...");
+        }
+
+        if (_todoPeekItem != null)
+        {
+            _todoPeekItem.Visible = activeTodoCount > 0;
+            _todoPeekItem.Text = $"📌 唤出待办备忘浮窗 ({activeTodoCount})";
         }
 
         if (_notifyIcon != null)
@@ -370,6 +422,7 @@ public static class TrayIconService
         SmartLockService.UnreadIntruderDetectedOnUnlock -= OnUnreadIntruderDetectedOnUnlock;
         IntruderEvidenceService.EvidenceChanged -= OnIntruderEvidenceChanged;
         RepaymentReminderService.StateChanged -= UpdateMenuStates;
+        TodoReminderService.StateChanged -= UpdateMenuStates;
 
         if (_notifyIcon != null)
         {
@@ -385,8 +438,11 @@ public static class TrayIconService
         }
 
         DesktopInteractionHook.Stop();
+        FloatingWidgetHostCoordinator.ShutdownAll();
         SmartLockService.Shutdown();
         RepaymentReminderService.Shutdown();
+        TodoReminderService.Shutdown();
+        DesktopAlarmHost.Shutdown();
 
         // 显式确保退出前将隐藏的桌面图标强制还原
         EmergencyRecoveryService.RestoreDesktopIconsIfHidden("托盘菜单退出");

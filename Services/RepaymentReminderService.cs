@@ -1,5 +1,4 @@
-using System.Windows.Threading;
-using Microsoft.Win32;
+using System.Runtime.Versioning;
 using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Views;
 using WpfApplication = System.Windows.Application;
@@ -7,17 +6,21 @@ using WpfApplication = System.Windows.Application;
 namespace RestoreDesktopIcons.Services;
 
 /// <summary>
-/// 信用守护后台调度与窗口协调服务（与桌面图标守护核心逻辑完全解耦）
+/// 信用守护后台调度与窗口协调服务（已接入统一 DesktopAlarmHost 精准单闹钟，与桌面图标守护完全解耦）
 /// </summary>
+[SupportedOSPlatform("windows6.0.6000")]
 public static class RepaymentReminderService
 {
+    private const string AlarmSourceKey = "CreditGuard";
+
     private static readonly object SyncLock = new();
     private static RepaymentStoreModel _store = new();
-    private static DispatcherTimer? _pollTimer;
     private static RepaymentFloatingWidget? _floatingWidget;
     private static RepaymentConfigWindow? _configWindow;
     private static bool _isInitialized;
     private static bool _isShuttingDown;
+    private static string? _lastWidgetFingerprint;
+    private static string _lastAlertsSignature = string.Empty;
 
     public static event Action? StateChanged;
 
@@ -26,28 +29,30 @@ public static class RepaymentReminderService
         if (_isInitialized) return;
         _isInitialized = true;
         _isShuttingDown = false;
+        _lastWidgetFingerprint = null;
 
         lock (SyncLock)
         {
             _store = RepaymentStorageService.Load();
+            _lastAlertsSignature = RepaymentScheduleCalculator.ComputeCardsFingerprint(BuildActiveAlertsLocked(DateTime.Now));
         }
 
-        SystemEvents.PowerModeChanged += OnPowerModeChanged;
-        SystemEvents.SessionSwitch += OnSessionSwitch;
+        PrivacyCurtainService.ActiveStateChanged += OnPrivacyCurtainStateChanged;
 
-        WpfApplication.Current?.Dispatcher.InvokeAsync(() =>
+        RunOnUiThread(() =>
         {
-            _pollTimer = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromSeconds(30)
-            };
-            _pollTimer.Tick += (_, _) => EvaluateAndRefresh();
-            _pollTimer.Start();
+            if (_isShuttingDown) return;
+
+            DesktopAlarmHost.RegisterSource(
+                AlarmSourceKey,
+                ComputeNextWakeTime,
+                _ => EvaluateAndRefresh(),
+                triggerInitialEvaluation: false);
 
             EvaluateAndRefresh();
-        });
+        }, preferSync: false);
 
-        AppLogger.Info($"[CreditGuard] 信用守护服务初始化完成，共加载 {_store.Items.Count} 条配置");
+        AppLogger.Info($"[CreditGuard] 信用守护服务初始化完成，共加载 {_store.Items.Count} 条配置（已接入精准单闹钟）");
     }
 
     public static void Shutdown()
@@ -55,16 +60,14 @@ public static class RepaymentReminderService
         if (!_isInitialized) return;
         _isShuttingDown = true;
 
-        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-        SystemEvents.SessionSwitch -= OnSessionSwitch;
-
-        _pollTimer?.Stop();
-        _pollTimer = null;
+        PrivacyCurtainService.ActiveStateChanged -= OnPrivacyCurtainStateChanged;
+        DesktopAlarmHost.UnregisterSource(AlarmSourceKey);
 
         try
         {
             if (_floatingWidget != null)
             {
+                FloatingWidgetHostCoordinator.UnregisterWidget(FloatingWidgetHostCoordinator.CreditGuardKey, _floatingWidget);
                 _floatingWidget.AllowClose = true;
                 _floatingWidget.Close();
                 _floatingWidget = null;
@@ -80,32 +83,55 @@ public static class RepaymentReminderService
             AppLogger.Debug($"[CreditGuard] 关闭窗口清理异常: {ex.Message}");
         }
 
+        _lastWidgetFingerprint = null;
         _isInitialized = false;
     }
 
-    private static void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    private static DateTime? ComputeNextWakeTime(DateTime now)
     {
-        if (e.Mode == PowerModes.Resume)
+        lock (SyncLock)
         {
-            WpfApplication.Current?.Dispatcher.InvokeAsync(() => EvaluateAndRefresh());
+            return RepaymentScheduleCalculator.ComputeNextWakeTime(_store, now);
         }
     }
 
-    private static void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    private static void OnPrivacyCurtainStateChanged(bool curtainActive)
     {
-        if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect)
+        // B04：隐私遮罩展开时在 UI 线程同步挂起（保留 TriggerSequence，恢复后维持原堆叠顺序）
+        RunOnUiThread(() =>
         {
-            WpfApplication.Current?.Dispatcher.InvokeAsync(() => EvaluateAndRefresh());
-        }
+            if (_isShuttingDown) return;
+
+            if (curtainActive)
+            {
+                if (_floatingWidget != null)
+                {
+                    if (_floatingWidget.IsPreviewMode)
+                    {
+                        _floatingWidget.ClearPreviewCards();
+                        _lastWidgetFingerprint = null;
+                        FloatingWidgetHostCoordinator.HideWidget(FloatingWidgetHostCoordinator.CreditGuardKey, _floatingWidget);
+                    }
+                    else if (_floatingWidget.IsVisible)
+                    {
+                        FloatingWidgetHostCoordinator.SuspendWidgetForPrivacy(FloatingWidgetHostCoordinator.CreditGuardKey, _floatingWidget);
+                    }
+                }
+            }
+            else
+            {
+                EvaluateAndRefresh();
+            }
+        }, preferSync: true);
     }
 
     public static void OpenConfigWindow()
     {
-        WpfApplication.Current?.Dispatcher.InvokeAsync(() =>
+        RunOnUiThread(() =>
         {
             if (_isShuttingDown) return;
 
-            if (_configWindow == null || !_configWindow.IsLoaded)
+            if (_configWindow == null)
             {
                 _configWindow = new RepaymentConfigWindow();
                 _configWindow.Closed += (_, _) => _configWindow = null;
@@ -118,19 +144,19 @@ public static class RepaymentReminderService
                 _configWindow.Show();
                 _configWindow.Activate();
             }
-        });
+        }, preferSync: true);
     }
 
     public static void ShowPreviewWidget()
     {
-        WpfApplication.Current?.Dispatcher.InvokeAsync(() =>
+        RunOnUiThread(() =>
         {
-            if (_isShuttingDown) return;
+            if (_isShuttingDown || PrivacyCurtainService.IsActive) return;
 
             var realAlerts = BuildActiveAlerts(DateTime.Now);
             if (realAlerts.Count > 0)
             {
-                ShowFloatingWidget(realAlerts);
+                ShowFloatingWidget(realAlerts, forceUpdate: true);
                 return;
             }
 
@@ -163,8 +189,8 @@ public static class RepaymentReminderService
                 }
             };
 
-            ShowFloatingWidget(previewCards);
-        });
+            ShowFloatingWidget(previewCards, forceUpdate: true);
+        }, preferSync: true);
     }
 
     public static List<RepaymentItemModel> GetItems()
@@ -206,6 +232,7 @@ public static class RepaymentReminderService
             RepaymentStorageService.Save(_store);
         }
 
+        DesktopAlarmHost.Recalculate();
         EvaluateAndRefresh();
         NotifyStateChanged();
     }
@@ -224,6 +251,7 @@ public static class RepaymentReminderService
             RepaymentStorageService.Save(_store);
         }
 
+        DesktopAlarmHost.Recalculate();
         EvaluateAndRefresh();
         NotifyStateChanged();
     }
@@ -238,6 +266,7 @@ public static class RepaymentReminderService
             RepaymentStorageService.Save(_store);
         }
 
+        DesktopAlarmHost.Recalculate();
         EvaluateAndRefresh();
         NotifyStateChanged();
     }
@@ -257,6 +286,7 @@ public static class RepaymentReminderService
             RepaymentStorageService.Save(_store);
         }
 
+        DesktopAlarmHost.Recalculate();
         EvaluateAndRefresh();
         NotifyStateChanged();
     }
@@ -272,6 +302,7 @@ public static class RepaymentReminderService
             RepaymentStorageService.Save(_store);
         }
 
+        DesktopAlarmHost.Recalculate();
         EvaluateAndRefresh();
         NotifyStateChanged();
     }
@@ -287,6 +318,7 @@ public static class RepaymentReminderService
             }
         }
 
+        DesktopAlarmHost.Recalculate();
         EvaluateAndRefresh();
         NotifyStateChanged();
     }
@@ -346,6 +378,7 @@ public static class RepaymentReminderService
                 RepaymentStorageService.Save(_store);
         }
 
+        DesktopAlarmHost.Recalculate();
         EvaluateAndRefresh();
         if (changed)
             NotifyStateChanged();
@@ -359,7 +392,7 @@ public static class RepaymentReminderService
         }
     }
 
-    public static void SaveWidgetPosition(double left, double top)
+    public static void SaveWidgetPosition(double? left, double? top)
     {
         lock (SyncLock)
         {
@@ -369,50 +402,87 @@ public static class RepaymentReminderService
         }
     }
 
+    public static void ResetWidgetPosition()
+    {
+        SaveWidgetPosition(null, null);
+        RunOnUiThread(() =>
+        {
+            FloatingWidgetHostCoordinator.ResetPreferredPosition(FloatingWidgetHostCoordinator.CreditGuardKey);
+        }, preferSync: true);
+    }
+
+    public static void ClearPreviewState()
+    {
+        _lastWidgetFingerprint = null;
+    }
+
     public static void EvaluateAndRefresh()
     {
         if (_isShuttingDown) return;
 
         var alerts = BuildActiveAlerts(DateTime.Now);
+        string currentSig = RepaymentScheduleCalculator.ComputeCardsFingerprint(alerts);
 
-        WpfApplication.Current?.Dispatcher.InvokeAsync(() =>
+        RunOnUiThread(() =>
         {
             if (_isShuttingDown) return;
 
+            if (!string.Equals(currentSig, _lastAlertsSignature, StringComparison.Ordinal))
+            {
+                _lastAlertsSignature = currentSig;
+                NotifyStateChanged();
+            }
+
+            if (PrivacyCurtainService.IsActive)
+            {
+                if (_floatingWidget != null && _floatingWidget.IsVisible)
+                {
+                    FloatingWidgetHostCoordinator.SuspendWidgetForPrivacy(FloatingWidgetHostCoordinator.CreditGuardKey, _floatingWidget);
+                }
+                return;
+            }
+
             if (alerts.Count > 0)
             {
-                ShowFloatingWidget(alerts);
+                ShowFloatingWidget(alerts, forceUpdate: false);
             }
-            else if (_floatingWidget != null && !_floatingWidget.IsPreviewMode && _floatingWidget.IsVisible)
+            else if (_floatingWidget != null && !_floatingWidget.IsPreviewMode &&
+                     (_floatingWidget.IsVisible || FloatingWidgetHostCoordinator.IsWidgetSuspended(FloatingWidgetHostCoordinator.CreditGuardKey)))
             {
-                _floatingWidget.Hide();
+                _lastWidgetFingerprint = null;
+                FloatingWidgetHostCoordinator.HideWidget(FloatingWidgetHostCoordinator.CreditGuardKey, _floatingWidget);
             }
-        });
+        }, preferSync: false);
     }
 
     private static List<RepaymentAlertCardModel> BuildActiveAlerts(DateTime now)
     {
-        var results = new List<RepaymentAlertCardModel>();
-
         lock (SyncLock)
         {
-            foreach (var item in _store.Items)
+            return BuildActiveAlertsLocked(now);
+        }
+    }
+
+    private static List<RepaymentAlertCardModel> BuildActiveAlertsLocked(DateTime now)
+    {
+        var results = new List<RepaymentAlertCardModel>();
+
+        foreach (var item in _store.Items)
+        {
+            if (RepaymentScheduleCalculator.ShouldShowPopup(item, _store, now, out var match) && match != null)
             {
-                if (RepaymentScheduleCalculator.ShouldShowPopup(item, _store, now, out var match) && match != null)
+                results.Add(new RepaymentAlertCardModel
                 {
-                    results.Add(new RepaymentAlertCardModel
-                    {
-                        ItemId = item.Id,
-                        AccountType = item.AccountType,
-                        Name = item.Name,
-                        RepaymentDay = item.RepaymentDay,
-                        Note = item.Note,
-                        Stage = match.Stage,
-                        CycleKey = match.CycleKey,
-                        DueDate = match.DueDate,
-                        IsPreview = false
-                    });
-                }
+                    ItemId = item.Id,
+                    AccountType = item.AccountType,
+                    Name = item.Name,
+                    RepaymentDay = item.RepaymentDay,
+                    Note = item.Note,
+                    Stage = match.Stage,
+                    CycleKey = match.CycleKey,
+                    DueDate = match.DueDate,
+                    IsPreview = false
+                });
             }
         }
 
@@ -423,20 +493,38 @@ public static class RepaymentReminderService
             .ToList();
     }
 
-    private static void ShowFloatingWidget(List<RepaymentAlertCardModel> cards)
+    private static void ShowFloatingWidget(List<RepaymentAlertCardModel> cards, bool forceUpdate)
     {
-        if (_floatingWidget == null || !_floatingWidget.IsLoaded)
+        if (_floatingWidget == null)
         {
             _floatingWidget = new RepaymentFloatingWidget();
+            _floatingWidget.Closed += (_, _) =>
+            {
+                _floatingWidget = null;
+                _lastWidgetFingerprint = null;
+            };
         }
 
+        string fingerprint = RepaymentScheduleCalculator.ComputeCardsFingerprint(cards);
+        if (!forceUpdate &&
+            _floatingWidget.IsVisible &&
+            string.Equals(_lastWidgetFingerprint, fingerprint, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastWidgetFingerprint = fingerprint;
         _floatingWidget.UpdateCards(cards);
 
-        if (!_floatingWidget.IsVisible)
-        {
-            _floatingWidget.EnsurePositionInsideWorkArea();
-            _floatingWidget.Show();
-        }
+        var (savedLeft, savedTop) = GetSavedWidgetPosition();
+        double estHeight = Math.Min(540, 80 + Math.Max(1, cards.Count) * 120);
+
+        FloatingWidgetHostCoordinator.ShowOrUpdateWidget(
+            FloatingWidgetHostCoordinator.CreditGuardKey,
+            _floatingWidget,
+            estHeight,
+            savedLeft,
+            savedTop);
     }
 
     private static RepaymentCycleStateModel GetOrCreateCycleState(string itemId, string cycleKey)
@@ -448,6 +536,22 @@ public static class RepaymentReminderService
             _store.CycleStates[key] = state;
         }
         return state;
+    }
+
+    private static void RunOnUiThread(Action action, bool preferSync)
+    {
+        var dispatcher = WpfApplication.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+            return;
+
+        if (preferSync && dispatcher.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            dispatcher.InvokeAsync(action);
+        }
     }
 
     private static void NotifyStateChanged()

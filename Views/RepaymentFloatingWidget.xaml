@@ -109,7 +109,13 @@
                     CornerRadius="14,14,0,0"
                     Padding="14,10"
                     Cursor="SizeAll"
+                    ToolTip="按住拖动位置；拖回右下角自动吸附，或双击/右键复位自动堆叠"
                     MouseLeftButtonDown="Header_MouseLeftButtonDown">
+                <Border.ContextMenu>
+                    <ContextMenu>
+                        <MenuItem Header="📍 复位到右下角自动堆叠" Click="MenuResetPosition_Click"/>
+                    </ContextMenu>
+                </Border.ContextMenu>
                 <DockPanel LastChildFill="False">
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                         <TextBlock Text="✨ 信用满分守护" FontSize="13" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
@@ -140,7 +146,7 @@
             </Border>
 
             <!-- 卡片列表容器 -->
-            <ScrollViewer Grid.Row="1" MaxHeight="440" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <ScrollViewer x:Name="CardsScrollViewer" Grid.Row="1" MaxHeight="440" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <ItemsControl x:Name="CardsItemsControl" Margin="10">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>

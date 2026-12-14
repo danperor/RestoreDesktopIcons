@@ -80,6 +80,16 @@ public partial class MainWindow : Window
         RepaymentReminderService.OpenConfigWindow();
     }
 
+    private void BtnOpenTodoGuard_Click(object sender, RoutedEventArgs e)
+    {
+        TodoReminderService.OpenConfigWindow();
+    }
+
+    private void BtnQuickAddTodo_Click(object sender, RoutedEventArgs e)
+    {
+        TodoReminderService.OpenQuickAddWindow();
+    }
+
     private void DataGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (DataContext is MainViewModel vm && vm.CanRestoreOrDelete)

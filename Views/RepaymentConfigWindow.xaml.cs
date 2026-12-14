@@ -134,6 +134,12 @@ public partial class RepaymentConfigWindow : Window
         RepaymentReminderService.ShowPreviewWidget();
     }
 
+    private void BtnResetWidgetPosition_Click(object sender, RoutedEventArgs e)
+    {
+        RepaymentReminderService.ResetWidgetPosition();
+        ModernMessageBox.ShowInfo("已清除信用守护浮窗的自定义坐标，恢复为右下角自动递进堆叠停靠。", "位置已复位", this);
+    }
+
     private void ChkAutoStartup_Click(object sender, RoutedEventArgs e)
     {
         bool target = ChkAutoStartup.IsChecked == true;

@@ -26,6 +26,12 @@ public static class PrivacyCurtainService
     private static DispatcherTimer? _watchdogTimer;
     private static DispatcherTimer? _holdLockFallbackTimer;
     private static volatile bool _isHoldingForLock;
+    private static bool _lastNotifiedActive;
+
+    /// <summary>
+    /// 隐私遮罩激活状态变化事件（true=展开遮罩，false=完全撤除；供提醒浮窗自动避让防窥视）
+    /// </summary>
+    public static event Action<bool>? ActiveStateChanged;
 
     /// <summary>
     /// 主屏遮罩倒计时模式下的按钮点击事件（「立即核验主人」或「我在电脑前 (取消)」）
@@ -151,6 +157,8 @@ public static class PrivacyCurtainService
                 win.Closed += (_, _) => _fadingWindows.Remove(win);
                 win.BeginFadeOutAndClose(durationMs);
             }
+
+            NotifyActiveStateIfChanged();
         });
     }
 
@@ -178,6 +186,8 @@ public static class PrivacyCurtainService
                 win.ActionRequested -= OnPrimaryActionRequested;
                 win.ForceClose();
             }
+
+            NotifyActiveStateIfChanged();
         });
     }
 
@@ -244,6 +254,25 @@ public static class PrivacyCurtainService
         _activeWindows.Add(primaryWin);
         _primaryWindow = primaryWin;
         primaryWin.Show();
+
+        NotifyActiveStateIfChanged();
+    }
+
+    private static void NotifyActiveStateIfChanged()
+    {
+        bool current = IsActive;
+        if (current == _lastNotifiedActive)
+            return;
+
+        _lastNotifiedActive = current;
+        try
+        {
+            ActiveStateChanged?.Invoke(current);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("[SmartLock-Curtain] 广播隐私遮罩状态变更异常", ex);
+        }
     }
 
     private static void OnPrimaryActionRequested()
