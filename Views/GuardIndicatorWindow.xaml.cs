@@ -1,8 +1,11 @@
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using RestoreDesktopIcons.Models;
@@ -10,6 +13,9 @@ using RestoreDesktopIcons.Services;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 using ColorConverter = System.Windows.Media.ColorConverter;
+using Cursors = System.Windows.Input.Cursors;
+using Point = System.Windows.Point;
+using Size = System.Windows.Size;
 
 namespace RestoreDesktopIcons.Views;
 
@@ -25,24 +31,25 @@ public partial class GuardIndicatorWindow : Window
     private const uint MonitorDefaultToPrimary = 1;
     private const uint SwpNoSize = 0x0001;
     private const uint SwpNoActivate = 0x0010;
-    private const int WcaAccentPolicy = 19;
-    private const int AccentDisabled = 0;
-    private const int AccentEnableAcrylicBlurBehind = 4;
-    private const uint AcrylicTintAbgr = 0xB02D1B12;
+    private const double RingCenter = 26;
+    private const double RingRadius = 22;
+    private const double MaxCapsuleTextWidth = 196;
 
-    private static readonly Brush GreenBrush = CreateBrush("#34D399");
-    private static readonly Brush GreenBackgroundBrush = CreateBrush("#2634D399");
-    private static readonly Brush YellowBrush = CreateBrush("#FBBF24");
-    private static readonly Brush YellowBackgroundBrush = CreateBrush("#26F59E0B");
-    private static readonly Brush OrangeBrush = CreateBrush("#FB923C");
-    private static readonly Brush OrangeBackgroundBrush = CreateBrush("#26F97316");
-    private static readonly Brush RedBrush = CreateBrush("#FB7185");
-    private static readonly Brush RedBackgroundBrush = CreateBrush("#33F43F5E");
-    private static readonly Brush GrayBrush = CreateBrush("#94A3B8");
-    private static readonly Brush GrayBackgroundBrush = CreateBrush("#2694A3B8");
+    private static readonly Dictionary<string, Brush> BrushCache = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly DispatcherTimer _capsuleCollapseTimer;
     private HwndSource? _hwndSource;
     private SmartLockGuardVisualState _visualState = SmartLockGuardVisualState.Starting;
+    private bool _hasInitializedState;
+    private DateTime? _lastObservedPauseUntilUtc;
+    private DateTime? _pauseObservedStartUtc;
+    private DateTime? _pauseObservedUntilUtc;
+    private bool _isSpinnerRunning;
+    private bool _isFailedPulseRunning;
+    private bool _isCapsuleExpanded;
+    private double _capsuleTargetWidth;
+    private int _capsuleAnimationToken;
+    private bool? _lastAppliedInteractive;
     private bool _repositionPending;
     private bool _nativeStyleErrorLogged;
 
@@ -55,8 +62,12 @@ public partial class GuardIndicatorWindow : Window
     {
         InitializeComponent();
         Rect workArea = SystemParameters.WorkArea;
-        Left = Math.Max(workArea.Left, workArea.Right - 280);
-        Top = Math.Max(workArea.Top, workArea.Bottom - 100);
+        Left = Math.Max(workArea.Left, workArea.Right - Width - 16);
+        Top = Math.Max(workArea.Top, workArea.Bottom - Height - 16);
+
+        _capsuleCollapseTimer = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher);
+        _capsuleCollapseTimer.Tick += OnCapsuleCollapseTimerTick;
+
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
         SizeChanged += OnSizeChanged;
@@ -77,37 +88,77 @@ public partial class GuardIndicatorWindow : Window
             return;
         }
 
-        _visualState = state;
-        ActionsPanel.Visibility = state == SmartLockGuardVisualState.Failed ? Visibility.Visible : Visibility.Collapsed;
-        RestartButton.IsEnabled = state == SmartLockGuardVisualState.Failed;
-        ConfigButton.IsEnabled = state == SmartLockGuardVisualState.Failed;
+        SmartLockGuardVisualState previousState = _visualState;
+        bool hasPreviousState = _hasInitializedState;
+        DateTime? previousPauseUntilUtc = _lastObservedPauseUntilUtc;
 
-        switch (state)
+        _visualState = state;
+        _hasInitializedState = true;
+        _lastObservedPauseUntilUtc = state == SmartLockGuardVisualState.Paused ? status?.PauseUntilUtc : null;
+
+        bool isFailed = state == SmartLockGuardVisualState.Failed;
+        var cursor = isFailed ? Cursors.Hand : Cursors.Arrow;
+        HitTargetEllipse.Cursor = cursor;
+        CapsuleBorder.Cursor = cursor;
+
+        GuardIndicatorVisualSpec spec = GuardIndicatorVisualPolicy.GetVisualSpec(state);
+        ApplyVisualSpec(spec);
+
+        string tooltip;
+        if (state == SmartLockGuardVisualState.Paused)
         {
-            case SmartLockGuardVisualState.Guarding:
-                ApplyVisual("🛡", "隐私守护中", detail ?? "心跳、主循环与保护自检均正常", GreenBrush, GreenBackgroundBrush);
-                break;
-            case SmartLockGuardVisualState.Paused:
-                ApplyPausedVisual(status, nowUtc, detail);
-                break;
-            case SmartLockGuardVisualState.Starting:
-                ApplyVisual("…", "守护自检中", detail ?? "正在等待首次健康快照", OrangeBrush, OrangeBackgroundBrush);
-                break;
-            case SmartLockGuardVisualState.Recovering:
-                ApplyVisual("↻", "守护恢复中", detail ?? "正在恢复核心并等待自检", OrangeBrush, OrangeBackgroundBrush);
-                break;
-            case SmartLockGuardVisualState.Degraded:
-                ApplyVisual("⚠", "保护退化", status?.DegradedReason ?? detail ?? "保护能力不完整", OrangeBrush, OrangeBackgroundBrush);
-                break;
-            case SmartLockGuardVisualState.Failed:
-                ApplyVisual("✕", "保护失效", detail ?? "核心失联且自动恢复失败", RedBrush, RedBackgroundBrush);
-                break;
-            default:
-                ApplyVisual("?", "状态未知", detail ?? "状态数据已过期，无法确认核心状态", GrayBrush, GrayBackgroundBrush);
-                break;
+            tooltip = BuildPausedToolTip(status, nowUtc, detail);
+            UpdatePauseProgress(status, nowUtc);
+        }
+        else
+        {
+            _pauseObservedStartUtc = null;
+            _pauseObservedUntilUtc = null;
+            SetProgressArc(0);
+            tooltip = state switch
+            {
+                SmartLockGuardVisualState.Guarding => CombineToolTip("隐私守护中，离席将自动锁屏", detail),
+                SmartLockGuardVisualState.Starting => CombineToolTip("守护自检中", detail),
+                SmartLockGuardVisualState.Recovering => CombineToolTip("守护恢复中", detail),
+                SmartLockGuardVisualState.Degraded => CombineToolTip("保护退化", status?.DegradedReason ?? detail),
+                SmartLockGuardVisualState.Failed => CombineToolTip("保护失效：左键立即重启，右键打开详情", detail),
+                _ => CombineToolTip("状态未知，正在确认保护状态", detail)
+            };
         }
 
-        ApplyExtendedStyles(state == SmartLockGuardVisualState.Failed);
+        HitTargetEllipse.ToolTip = tooltip;
+        CapsuleBorder.ToolTip = tooltip;
+
+        string capsuleText = GuardIndicatorVisualPolicy.BuildCapsuleText(state, status, nowUtc);
+        if (GuardIndicatorVisualPolicy.ShouldTriggerCapsuleToast(
+                hasPreviousState,
+                previousState,
+                state,
+                previousPauseUntilUtc,
+                _lastObservedPauseUntilUtc))
+        {
+            ShowCapsuleToast(capsuleText, spec, GuardIndicatorVisualPolicy.GetCapsuleDuration(state));
+        }
+        else if (_isCapsuleExpanded)
+        {
+            CapsuleBorder.BorderBrush = GetBrush(spec.CapsuleBorderHex);
+            if (!string.Equals(CapsuleText.Text, capsuleText, StringComparison.Ordinal))
+            {
+                double measuredWidth = MeasureCapsuleTextWidth(capsuleText);
+                if (measuredWidth > _capsuleTargetWidth)
+                {
+                    _capsuleTargetWidth = measuredWidth;
+                    double currentWidth = double.IsNaN(CapsuleTextClip.Width) ? 0 : CapsuleTextClip.Width;
+                    var growAnim = new DoubleAnimation(currentWidth, measuredWidth, TimeSpan.FromMilliseconds(140))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                    };
+                    CapsuleTextClip.BeginAnimation(WidthProperty, growAnim);
+                }
+            }
+        }
+
+        ApplyExtendedStyles(isFailed);
     }
 
     protected override void OnClosing(CancelEventArgs e)
@@ -120,40 +171,217 @@ public partial class GuardIndicatorWindow : Window
         base.OnClosing(e);
     }
 
-    private void ApplyVisual(string icon, string text, string detail, Brush accent, Brush iconBackground)
+    private void ApplyVisualSpec(GuardIndicatorVisualSpec spec)
     {
-        StatusIcon.Text = icon;
-        StatusIcon.Foreground = accent;
-        StatusText.Text = text;
-        StatusDetail.Text = detail;
-        StatusDetail.Visibility = string.IsNullOrWhiteSpace(detail) ? Visibility.Collapsed : Visibility.Visible;
-        IconBorder.Background = iconBackground;
-        CapsuleBorder.BorderBrush = accent;
-        CapsuleBorder.ToolTip = detail;
+        ShieldPath.Fill = GetBrush(spec.ShieldFillHex);
+        ShieldPath.Stroke = GetBrush(spec.ShieldStrokeHex);
+        BaseRing.Stroke = GetBrush(spec.BaseRingHex);
+        ProgressArc.Stroke = GetBrush(spec.AccentHex);
+        SpinnerArc.Stroke = GetBrush(spec.AccentHex);
+
+        Brush glyphBrush = GetBrush(spec.GlyphStrokeHex);
+        GlyphCheckmark.Stroke = glyphBrush;
+        GlyphPause.Stroke = glyphBrush;
+        GlyphExclamation.Stroke = glyphBrush;
+        GlyphQuestion.Stroke = glyphBrush;
+
+        GlyphCheckmark.Visibility = spec.Glyph == GuardShieldGlyph.Checkmark ? Visibility.Visible : Visibility.Collapsed;
+        GlyphPause.Visibility = spec.Glyph == GuardShieldGlyph.Pause ? Visibility.Visible : Visibility.Collapsed;
+        GlyphExclamation.Visibility = spec.Glyph == GuardShieldGlyph.Exclamation ? Visibility.Visible : Visibility.Collapsed;
+        GlyphQuestion.Visibility = spec.Glyph == GuardShieldGlyph.Question ? Visibility.Visible : Visibility.Collapsed;
+
+        UpdateRingAnimations(spec.RingMode);
     }
 
-    private void ApplyPausedVisual(SmartLockGuardStatus? status, DateTime nowUtc, string? detail)
+    private void UpdateRingAnimations(GuardRingAnimationMode mode)
+    {
+        bool shouldSpin = mode == GuardRingAnimationMode.Spinning;
+        if (shouldSpin != _isSpinnerRunning)
+        {
+            _isSpinnerRunning = shouldSpin;
+            if (shouldSpin)
+            {
+                SpinnerLayer.Visibility = Visibility.Visible;
+                var spinAnim = new DoubleAnimation(0, 360, TimeSpan.FromMilliseconds(1350))
+                {
+                    RepeatBehavior = RepeatBehavior.Forever
+                };
+                SpinnerRotateTransform.BeginAnimation(RotateTransform.AngleProperty, spinAnim);
+            }
+            else
+            {
+                SpinnerRotateTransform.BeginAnimation(RotateTransform.AngleProperty, null);
+                SpinnerRotateTransform.Angle = 0;
+                SpinnerLayer.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        bool shouldPulse = mode == GuardRingAnimationMode.BreathingAlert;
+        if (shouldPulse != _isFailedPulseRunning)
+        {
+            _isFailedPulseRunning = shouldPulse;
+            if (shouldPulse)
+            {
+                var pulseAnim = new DoubleAnimation(1.0, 0.35, TimeSpan.FromMilliseconds(1050))
+                {
+                    AutoReverse = true,
+                    RepeatBehavior = RepeatBehavior.Forever,
+                    EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+                };
+                BaseRing.BeginAnimation(OpacityProperty, pulseAnim);
+            }
+            else
+            {
+                BaseRing.BeginAnimation(OpacityProperty, null);
+                BaseRing.Opacity = 1.0;
+            }
+        }
+    }
+
+    private double MeasureCapsuleTextWidth(string text)
+    {
+        CapsuleText.Text = text;
+        CapsuleText.Measure(new Size(MaxCapsuleTextWidth, 44));
+        return Math.Clamp(Math.Ceiling(CapsuleText.DesiredSize.Width) + 4, 0, MaxCapsuleTextWidth);
+    }
+
+    private void ShowCapsuleToast(string text, GuardIndicatorVisualSpec spec, TimeSpan duration)
+    {
+        _capsuleCollapseTimer.Stop();
+        int token = ++_capsuleAnimationToken;
+        _isCapsuleExpanded = true;
+
+        CapsuleBorder.BorderBrush = GetBrush(spec.CapsuleBorderHex);
+        CapsuleBorder.Visibility = Visibility.Visible;
+
+        double targetWidth = MeasureCapsuleTextWidth(text);
+        _capsuleTargetWidth = targetWidth;
+
+        double currentWidth = double.IsNaN(CapsuleTextClip.Width) ? 0 : CapsuleTextClip.Width;
+        var widthAnim = new DoubleAnimation(currentWidth, targetWidth, TimeSpan.FromMilliseconds(240))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        var opacityAnim = new DoubleAnimation(CapsuleBorder.Opacity, 1.0, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+
+        CapsuleTextClip.BeginAnimation(WidthProperty, widthAnim);
+        CapsuleBorder.BeginAnimation(OpacityProperty, opacityAnim);
+
+        _capsuleCollapseTimer.Interval = duration;
+        _capsuleCollapseTimer.Tag = token;
+        _capsuleCollapseTimer.Start();
+    }
+
+    private void OnCapsuleCollapseTimerTick(object? sender, EventArgs e)
+    {
+        _capsuleCollapseTimer.Stop();
+        if (_capsuleCollapseTimer.Tag is int tagToken && tagToken != _capsuleAnimationToken) return;
+        CollapseCapsuleToast();
+    }
+
+    private void CollapseCapsuleToast()
+    {
+        int token = ++_capsuleAnimationToken;
+        _isCapsuleExpanded = false;
+        _capsuleTargetWidth = 0;
+
+        double currentWidth = double.IsNaN(CapsuleTextClip.Width) ? 0 : CapsuleTextClip.Width;
+        var widthAnim = new DoubleAnimation(currentWidth, 0, TimeSpan.FromMilliseconds(200))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        var opacityAnim = new DoubleAnimation(CapsuleBorder.Opacity, 0.0, TimeSpan.FromMilliseconds(200))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        widthAnim.Completed += (_, _) =>
+        {
+            if (token != _capsuleAnimationToken) return;
+            CapsuleTextClip.BeginAnimation(WidthProperty, null);
+            CapsuleTextClip.Width = 0;
+            CapsuleBorder.BeginAnimation(OpacityProperty, null);
+            CapsuleBorder.Opacity = 0;
+            CapsuleBorder.Visibility = Visibility.Collapsed;
+        };
+
+        CapsuleTextClip.BeginAnimation(WidthProperty, widthAnim);
+        CapsuleBorder.BeginAnimation(OpacityProperty, opacityAnim);
+    }
+
+    private static string CombineToolTip(string headline, string? detail) =>
+        string.IsNullOrWhiteSpace(detail) ? headline : $"{headline}\n{detail}";
+
+    private static string BuildPausedToolTip(SmartLockGuardStatus? status, DateTime nowUtc, string? detail)
+    {
+        string headline = "离席锁屏暂停中，外环为剩余倒计时";
+        if (status?.PauseUntilUtc is null) return CombineToolTip(headline, detail);
+
+        DateTime pauseUntilUtc = GuardIndicatorHealthPolicy.NormalizeUtc(status.PauseUntilUtc.Value);
+        TimeSpan remaining = pauseUntilUtc - nowUtc;
+        if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+        DateTime recoveryLocal = pauseUntilUtc.ToLocalTime();
+        string recoveryFormat = recoveryLocal.Date == DateTime.Now.Date ? "HH:mm:ss" : "MM-dd HH:mm:ss";
+        return CombineToolTip(
+            $"离席锁屏暂停中，剩余 {Math.Max(0, (int)remaining.TotalMinutes):00}:{remaining.Seconds:00}，将于 {recoveryLocal.ToString(recoveryFormat)} 自动恢复",
+            detail);
+    }
+
+    private void UpdatePauseProgress(SmartLockGuardStatus? status, DateTime nowUtc)
     {
         if (status?.PauseUntilUtc is null)
         {
-            ApplyVisual("Ⅱ", "已暂停", detail ?? "暂停截止时刻暂不可用", YellowBrush, YellowBackgroundBrush);
+            SetProgressArc(0);
             return;
         }
 
-        DateTime pauseUntilUtc = status.PauseUntilUtc.Value.Kind == DateTimeKind.Local
-            ? status.PauseUntilUtc.Value.ToUniversalTime()
-            : DateTime.SpecifyKind(status.PauseUntilUtc.Value, DateTimeKind.Utc);
-        TimeSpan remaining = pauseUntilUtc - nowUtc;
-        if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
-        string countdown = $"{Math.Max(0, (int)remaining.TotalMinutes):00}:{remaining.Seconds:00}";
-        DateTime recoveryLocal = pauseUntilUtc.ToLocalTime();
-        string recoveryFormat = recoveryLocal.Date == DateTime.Now.Date ? "HH:mm:ss" : "MM-dd HH:mm:ss";
-        ApplyVisual(
-            "Ⅱ",
-            $"已暂停 {countdown}",
-            detail ?? $"将于 {recoveryLocal.ToString(recoveryFormat)} 自动恢复",
-            YellowBrush,
-            YellowBackgroundBrush);
+        DateTime untilUtc = GuardIndicatorHealthPolicy.NormalizeUtc(status.PauseUntilUtc.Value);
+        DateTime startUtc;
+        if (status.PauseStartedUtc is { } startedUtc)
+        {
+            startUtc = GuardIndicatorHealthPolicy.NormalizeUtc(startedUtc);
+            _pauseObservedStartUtc = startUtc;
+            _pauseObservedUntilUtc = untilUtc;
+        }
+        else
+        {
+            if (_pauseObservedStartUtc is null || _pauseObservedUntilUtc != untilUtc)
+            {
+                _pauseObservedStartUtc = nowUtc;
+                _pauseObservedUntilUtc = untilUtc;
+            }
+            startUtc = _pauseObservedStartUtc.Value;
+        }
+
+        SetProgressArc(GuardIndicatorHealthPolicy.ComputePauseProgress(startUtc, untilUtc, nowUtc));
+    }
+
+    private void SetProgressArc(double fraction)
+    {
+        bool visible = fraction > 0.0005;
+        ProgressArc.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        ProgressArcUnderlay.Visibility = ProgressArc.Visibility;
+        if (!visible) return;
+
+        double angle = Math.Min(359.999, 360.0 * Math.Clamp(fraction, 0, 1));
+        double radians = angle * Math.PI / 180.0;
+        var startPoint = new Point(RingCenter, RingCenter - RingRadius);
+        var endPoint = new Point(
+            RingCenter + RingRadius * Math.Sin(radians),
+            RingCenter - RingRadius * Math.Cos(radians));
+        var figure = new PathFigure { StartPoint = startPoint, IsClosed = false };
+        figure.Segments.Add(new ArcSegment(
+            endPoint,
+            new Size(RingRadius, RingRadius),
+            0,
+            angle > 180,
+            SweepDirection.Clockwise,
+            true));
+        var geometry = new PathGeometry(new[] { figure });
+        ProgressArc.Data = geometry;
+        ProgressArcUnderlay.Data = geometry;
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -162,8 +390,7 @@ public partial class GuardIndicatorWindow : Window
         if (hwnd == IntPtr.Zero) return;
         _hwndSource = HwndSource.FromHwnd(hwnd);
         _hwndSource?.AddHook(WindowProcedure);
-        ApplyExtendedStyles(_visualState == SmartLockGuardVisualState.Failed);
-        ApplyAcrylic(false);
+        ApplyExtendedStyles(_visualState == SmartLockGuardVisualState.Failed, force: true);
         ScheduleReposition();
     }
 
@@ -173,6 +400,13 @@ public partial class GuardIndicatorWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _capsuleCollapseTimer.Stop();
+        _capsuleCollapseTimer.Tick -= OnCapsuleCollapseTimerTick;
+        _capsuleAnimationToken++;
+        UpdateRingAnimations(GuardRingAnimationMode.Static);
+        CapsuleTextClip.BeginAnimation(WidthProperty, null);
+        CapsuleBorder.BeginAnimation(OpacityProperty, null);
+
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
         if (_hwndSource is not null)
@@ -180,8 +414,6 @@ public partial class GuardIndicatorWindow : Window
             _hwndSource.RemoveHook(WindowProcedure);
             _hwndSource = null;
         }
-        IntPtr hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero) ApplyAcrylic(false);
     }
 
     private IntPtr WindowProcedure(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -242,8 +474,9 @@ public partial class GuardIndicatorWindow : Window
         }
     }
 
-    private void ApplyExtendedStyles(bool interactive)
+    private void ApplyExtendedStyles(bool interactive, bool force = false)
     {
+        if (!force && _lastAppliedInteractive == interactive) return;
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
         try
@@ -253,6 +486,7 @@ public partial class GuardIndicatorWindow : Window
             style = interactive ? style & ~WsExTransparent : style | WsExTransparent;
             SetWindowLongPtr(hwnd, GwlExStyle, new IntPtr(style));
             IsHitTestVisible = true;
+            _lastAppliedInteractive = interactive;
             _nativeStyleErrorLogged = false;
         }
         catch (Exception ex)
@@ -266,77 +500,29 @@ public partial class GuardIndicatorWindow : Window
         }
     }
 
-    private void ApplyAcrylic(bool enabled)
-    {
-        IntPtr hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd == IntPtr.Zero) return;
-        IntPtr accentPointer = IntPtr.Zero;
-        try
-        {
-            var accent = new AccentPolicy
-            {
-                AccentState = enabled ? AccentEnableAcrylicBlurBehind : AccentDisabled,
-                AccentFlags = enabled ? 2 : 0,
-                GradientColor = enabled ? AcrylicTintAbgr : 0,
-                AnimationId = 0
-            };
-            int size = Marshal.SizeOf<AccentPolicy>();
-            accentPointer = Marshal.AllocHGlobal(size);
-            Marshal.StructureToPtr(accent, accentPointer, false);
-            var data = new WindowCompositionAttributeData
-            {
-                Attribute = WcaAccentPolicy,
-                Data = accentPointer,
-                SizeOfData = size
-            };
-            SetWindowCompositionAttribute(hwnd, ref data);
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Debug($"守护指示器玻璃效果不可用，保留半透明降级背景: {ex.Message}");
-        }
-        finally
-        {
-            if (accentPointer != IntPtr.Zero) Marshal.FreeHGlobal(accentPointer);
-        }
-    }
-
-    private void RestartButton_Click(object sender, RoutedEventArgs e)
+    private void InteractiveArea_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
         if (_visualState != SmartLockGuardVisualState.Failed) return;
+        e.Handled = true;
         try { RestartRequested?.Invoke(); }
         catch (Exception ex) { AppLogger.Error("守护指示器手动重启操作异常", ex); }
     }
 
-    private void ConfigButton_Click(object sender, RoutedEventArgs e)
+    private void InteractiveArea_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
         if (_visualState != SmartLockGuardVisualState.Failed) return;
+        e.Handled = true;
         try { ShowConfigRequested?.Invoke(); }
         catch (Exception ex) { AppLogger.Error("守护指示器打开详情操作异常", ex); }
     }
 
-    private static Brush CreateBrush(string color)
+    private static Brush GetBrush(string color)
     {
+        if (BrushCache.TryGetValue(color, out Brush? cached)) return cached;
         var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
         brush.Freeze();
+        BrushCache[color] = brush;
         return brush;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct AccentPolicy
-    {
-        public int AccentState;
-        public int AccentFlags;
-        public uint GradientColor;
-        public int AnimationId;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct WindowCompositionAttributeData
-    {
-        public int Attribute;
-        public IntPtr Data;
-        public int SizeOfData;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -374,7 +560,4 @@ public partial class GuardIndicatorWindow : Window
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
-
-    [DllImport("user32.dll")]
-    private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
 }

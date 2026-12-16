@@ -1,4 +1,6 @@
 using System.Windows;
+using System.Windows.Input;
+using System.Windows.Interop;
 using RestoreDesktopIcons.Models;
 
 namespace RestoreDesktopIcons.Views;
@@ -21,8 +23,23 @@ public partial class SmartLockPauseDialog : Window
     public static TimeSpan? Prompt(Window? owner)
     {
         var dialog = new SmartLockPauseDialog();
-        if (owner != null) dialog.Owner = owner;
+        AttachOwner(dialog, owner);
         return dialog.ShowDialog() == true ? dialog.SelectedDuration : null;
+    }
+
+    internal static void AttachOwner(SmartLockPauseDialog dialog, Window? owner)
+    {
+        if (owner is null) return;
+        new WindowInteropHelper(owner).EnsureHandle();
+        dialog.Owner = owner;
+    }
+
+    private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.LeftButton == MouseButtonState.Pressed)
+        {
+            DragMove();
+        }
     }
 
     private void Input_Changed(object sender, RoutedEventArgs e) => UpdateRecoveryText();

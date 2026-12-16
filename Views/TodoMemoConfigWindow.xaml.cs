@@ -7,7 +7,6 @@ using System.Windows.Input;
 using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Services;
 using WpfButton = System.Windows.Controls.Button;
-using WpfContextMenu = System.Windows.Controls.ContextMenu;
 using WpfMenuItem = System.Windows.Controls.MenuItem;
 
 namespace RestoreDesktopIcons.Views;
@@ -441,20 +440,20 @@ public partial class TodoMemoConfigWindow : Window
         if (sender is not WpfButton btn || btn.Tag is not TodoMemoConfigRow row)
             return;
 
-        var menu = new WpfContextMenu
-        {
-            PlacementTarget = btn,
-            Placement = PlacementMode.Bottom
-        };
+        var menu = ModernContextMenu.CreateAttachedMenu(btn, PlacementMode.Bottom);
 
         DateTime previewNow = DateTime.Now;
         foreach (var opt in TodoMemoScheduleEngine.BuildQuickDeferOptions(previewNow))
         {
             var capturedOpt = opt;
             DateTime previewTime = opt.ResolveTargetTime(previewNow);
+            string timeHint = opt.IsRelative
+                ? TodoMemoScheduleEngine.FormatFriendlyDateTime(previewTime, previewNow)
+                : string.Empty;
             var item = new WpfMenuItem
             {
-                Header = $"{opt.Label}  ({TodoMemoScheduleEngine.FormatFriendlyDateTime(previewTime, previewNow)})"
+                Header = opt.Label,
+                InputGestureText = timeHint
             };
             // B07 修复：点击瞬间基于实时 now 结算
             item.Click += (_, _) =>
@@ -499,6 +498,7 @@ public partial class TodoMemoConfigWindow : Window
         if (row.IsRecurring)
         {
             var archiveItem = new WpfMenuItem { Header = "⏹ 永久归档停用此周期计划" };
+            ModernContextMenu.SetIsDanger(archiveItem, true);
             archiveItem.Click += (_, _) => TodoReminderService.MarkCompleted(row.Source.Id);
             menu.Items.Add(archiveItem);
         }

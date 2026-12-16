@@ -395,6 +395,7 @@ public sealed class GuardIndicatorSupervisor : IDisposable
             MonitorLoopLastTickUtc = current?.MonitorLoopLastTickUtc ?? DateTime.UtcNow,
             ProcessId = Environment.ProcessId,
             ProtectionState = current?.ProtectionState ?? SmartLockProtectionState.Guarding,
+            PauseStartedUtc = current?.PauseStartedUtc,
             PauseUntilUtc = current?.PauseUntilUtc,
             SelfCheckPassed = current?.SelfCheckPassed ?? false,
             DegradedReason = current?.DegradedReason,

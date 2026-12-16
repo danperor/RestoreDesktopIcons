@@ -24,6 +24,7 @@ public sealed class SmartLockGuardStatus
     public DateTime MonitorLoopLastTickUtc { get; set; }
     public int ProcessId { get; set; }
     public SmartLockProtectionState ProtectionState { get; set; }
+    public DateTime? PauseStartedUtc { get; set; }
     public DateTime? PauseUntilUtc { get; set; }
     public bool SelfCheckPassed { get; set; }
     public string? DegradedReason { get; set; }

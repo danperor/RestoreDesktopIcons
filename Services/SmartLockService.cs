@@ -172,6 +172,7 @@ public static class SmartLockService
 
     private static SmartLockProtectionState _protectionState = SmartLockProtectionState.Guarding;
     private static DateTime? _pauseUntilUtc;
+    private static DateTime? _pauseStartedUtc;
     private static string? _degradedReason;
     private static DateTime _lastMonitorLoopTickUtc = DateTime.MinValue;
     private static long _guardStatusSequence;
@@ -313,6 +314,8 @@ public static class SmartLockService
 
     public static DateTime? PauseUntilUtc => _pauseUntilUtc;
 
+    public static DateTime? PauseStartedUtc => _pauseStartedUtc;
+
     public static TimeSpan? PauseRemaining => GetPauseRemaining(_hooks.UtcNow());
 
     public static bool PauseProtection(TimeSpan duration) =>
@@ -338,6 +341,7 @@ public static class SmartLockService
             MonitorLoopLastTickUtc = lastMonitorLoopTickUtc,
             ProcessId = Environment.ProcessId,
             ProtectionState = _protectionState,
+            PauseStartedUtc = _pauseStartedUtc,
             PauseUntilUtc = _pauseUntilUtc,
             SelfCheckPassed = selfCheckPassed,
             DegradedReason = _degradedReason,
@@ -1687,6 +1691,7 @@ public static class SmartLockService
         _pauseUntilUtc = targetState == SmartLockProtectionState.Paused
             ? nowUtc.Add(clampedPause)
             : null;
+        _pauseStartedUtc = targetState == SmartLockProtectionState.Paused ? nowUtc : null;
         if (trigger == ProtectionTransitionTrigger.Startup)
         {
             _lastMonitorLoopTickUtc = nowUtc;

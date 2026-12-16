@@ -8,7 +8,6 @@ using System.Windows.Input;
 using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Services;
 using WpfButton = System.Windows.Controls.Button;
-using WpfContextMenu = System.Windows.Controls.ContextMenu;
 using WpfMenuItem = System.Windows.Controls.MenuItem;
 
 namespace RestoreDesktopIcons.Views;
@@ -147,18 +146,19 @@ public partial class RepaymentFloatingWidget : Window, IAdaptiveFloatingWidget
         if (sender is not WpfButton btn || btn.Tag is not RepaymentAlertCardModel card)
             return;
 
-        var menu = new WpfContextMenu
-        {
-            PlacementTarget = btn,
-            Placement = PlacementMode.Top
-        };
+        var menu = ModernContextMenu.CreateAttachedMenu(btn, PlacementMode.Top);
 
+        DateTime previewNow = DateTime.Now;
         int[] minutesOptions = [15, 30, 60, 180];
         foreach (int mins in minutesOptions)
         {
             string label = mins >= 60 ? $"{mins / 60} 小时后" : $"{mins} 分钟后";
             int capturedMins = mins;
-            var item = new WpfMenuItem { Header = label };
+            var item = new WpfMenuItem
+            {
+                Header = label,
+                InputGestureText = TodoMemoScheduleEngine.FormatFriendlyDateTime(previewNow.AddMinutes(mins), previewNow)
+            };
             item.Click += (_, _) => HandleSnooze(card, capturedMins);
             menu.Items.Add(item);
         }

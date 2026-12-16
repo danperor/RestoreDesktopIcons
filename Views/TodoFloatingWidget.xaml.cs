@@ -8,7 +8,6 @@ using System.Windows.Input;
 using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Services;
 using WpfButton = System.Windows.Controls.Button;
-using WpfContextMenu = System.Windows.Controls.ContextMenu;
 using WpfMenuItem = System.Windows.Controls.MenuItem;
 
 namespace RestoreDesktopIcons.Views;
@@ -178,20 +177,20 @@ public partial class TodoFloatingWidget : Window, IAdaptiveFloatingWidget
         if (sender is not WpfButton btn || btn.Tag is not TodoAlertCardModel card)
             return;
 
-        var menu = new WpfContextMenu
-        {
-            PlacementTarget = btn,
-            Placement = PlacementMode.Top
-        };
+        var menu = ModernContextMenu.CreateAttachedMenu(btn, PlacementMode.Top);
 
         DateTime previewNow = DateTime.Now;
         foreach (var opt in TodoMemoScheduleEngine.BuildQuickDeferOptions(previewNow))
         {
             var capturedOpt = opt;
             DateTime previewTime = opt.ResolveTargetTime(previewNow);
+            string timeHint = opt.IsRelative
+                ? TodoMemoScheduleEngine.FormatFriendlyDateTime(previewTime, previewNow)
+                : string.Empty;
             var item = new WpfMenuItem
             {
-                Header = $"{opt.Label}  ({TodoMemoScheduleEngine.FormatFriendlyDateTime(previewTime, previewNow)})"
+                Header = opt.Label,
+                InputGestureText = timeHint
             };
             // B07 修复：相对偏移预设在点击瞬间按实时 DateTime.Now 结算
             item.Click += (_, _) => HandleDeferOption(card, capturedOpt);

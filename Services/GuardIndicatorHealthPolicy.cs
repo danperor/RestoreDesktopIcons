@@ -60,6 +60,22 @@ public static class GuardIndicatorHealthPolicy
         return value.Kind == DateTimeKind.Utc ? value : DateTime.SpecifyKind(value, DateTimeKind.Utc);
     }
 
+    /// <summary>
+    /// 暂停倒计时环剩余比例：1 表示刚暂停（满环），0 表示已到期；结果钳制在 [0,1]。
+    /// 起点异常（不早于截止）但尚未到期时按满环处理，避免出现负比例或除零。
+    /// </summary>
+    public static double ComputePauseProgress(DateTime pauseStartUtc, DateTime pauseUntilUtc, DateTime nowUtc)
+    {
+        pauseStartUtc = NormalizeUtc(pauseStartUtc);
+        pauseUntilUtc = NormalizeUtc(pauseUntilUtc);
+        nowUtc = NormalizeUtc(nowUtc);
+        if (nowUtc >= pauseUntilUtc) return 0;
+        double totalMilliseconds = (pauseUntilUtc - pauseStartUtc).TotalMilliseconds;
+        if (totalMilliseconds <= 0) return 1;
+        double remainingMilliseconds = (pauseUntilUtc - nowUtc).TotalMilliseconds;
+        return Math.Clamp(remainingMilliseconds / totalMilliseconds, 0, 1);
+    }
+
     private static bool IsFresh(DateTime timestampUtc, DateTime nowUtc, TimeSpan timeout)
     {
         if (timestampUtc == default) return false;

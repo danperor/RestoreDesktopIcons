@@ -43,6 +43,7 @@ public static class TrayIconService
         // 1. 显示主界面
         var showMainItem = new ToolStripMenuItem("🪟 显示主界面", null, (_, _) => ShowMainWindow())
         {
+            Name = ModernTrayMenuRenderer.PrimaryItemName,
             Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold)
         };
         _contextMenu.Items.Add(showMainItem);
@@ -78,6 +79,7 @@ public static class TrayIconService
         _contextMenu.Items.Add(_smartLockConfigItem);
         _smartLockItem = new ToolStripMenuItem("🛡 离席自动锁屏：守护中")
         {
+            Name = ModernTrayMenuRenderer.StatusGuardingItemName,
             Enabled = false
         };
         _contextMenu.Items.Add(_smartLockItem);
@@ -85,11 +87,11 @@ public static class TrayIconService
         _smartLockPauseMenu = new ToolStripMenuItem("⏸ 暂停离席锁屏");
         (int Minutes, string Label)[] pauseOptions =
         [
+            (5, "5 分钟"),
             (15, "15 分钟"),
             (30, "30 分钟"),
             (60, "1 小时"),
-            (120, "2 小时"),
-            (240, "4 小时")
+            (120, "2 小时")
         ];
         foreach (var (minutes, label) in pauseOptions)
         {
@@ -226,7 +228,7 @@ public static class TrayIconService
         _contextMenu.Items.Add(new ToolStripSeparator());
 
         // 8. 退出程序
-        _contextMenu.Items.Add(new ToolStripMenuItem("❌ 退出守护程序", null, (_, _) =>
+        var exitItem = new ToolStripMenuItem("❌ 退出守护程序", null, (_, _) =>
         {
             if (SmartLockService.IsOwnerVerificationPending)
             {
@@ -235,7 +237,14 @@ public static class TrayIconService
                 return;
             }
             ExitApplication();
-        }));
+        })
+        {
+            Name = ModernTrayMenuRenderer.DangerItemName
+        };
+        _contextMenu.Items.Add(exitItem);
+
+        // 应用现代 Fluent 风格外观渲染（不改变任何业务逻辑）
+        new ModernTrayMenuRenderer().AttachToMenu(_contextMenu);
 
         // 提取程序主图标
         Icon appIcon = ExtractApplicationIcon();
@@ -351,6 +360,9 @@ public static class TrayIconService
 
         if (_smartLockItem != null)
         {
+            _smartLockItem.Name = isSmartLockPaused
+                ? ModernTrayMenuRenderer.StatusPausedItemName
+                : ModernTrayMenuRenderer.StatusGuardingItemName;
             _smartLockItem.Text = isSmartLockPaused
                 ? $"🛡 离席自动锁屏：已暂停（剩余 {pauseRemainingText} · {pauseResumeAtLocal} 恢复）"
                 : "🛡 离席自动锁屏：守护中";

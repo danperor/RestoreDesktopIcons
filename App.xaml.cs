@@ -76,9 +76,10 @@ public partial class App : System.Windows.Application
                 var (ipcServerPassed, ipcServerFailed, ipcServerReport) = Task.Run(() => Tests.GuardIndicatorServerTest.RunAllAsync()).GetAwaiter().GetResult();
                 var (ipcClientPassed, ipcClientFailed, ipcClientReport) = Task.Run(() => Tests.GuardIndicatorClientTest.RunAllAsync()).GetAwaiter().GetResult();
                 var (supervisorPassed, supervisorFailed, supervisorReport) = Tests.GuardIndicatorSupervisorTest.RunAll();
-                int totalPassed = policyPassed + smPassed + guardPassed + limiterPassed + ipcServerPassed + ipcClientPassed + supervisorPassed;
-                int totalFailed = policyFailed + smFailed + guardFailed + limiterFailed + ipcServerFailed + ipcClientFailed + supervisorFailed;
-                string report = $"{policyReport}{Environment.NewLine}{smReport}{Environment.NewLine}{guardReport}{Environment.NewLine}{limiterReport}{Environment.NewLine}{ipcServerReport}{Environment.NewLine}{ipcClientReport}{Environment.NewLine}{supervisorReport}{Environment.NewLine}>>> 全部测试汇总: 总计 {totalPassed + totalFailed} 项 | 通过 {totalPassed} | 失败 {totalFailed} <<<";
+                var (pauseDialogPassed, pauseDialogFailed, pauseDialogReport) = Tests.SmartLockPauseDialogOwnerTest.RunAll();
+                int totalPassed = policyPassed + smPassed + guardPassed + limiterPassed + ipcServerPassed + ipcClientPassed + supervisorPassed + pauseDialogPassed;
+                int totalFailed = policyFailed + smFailed + guardFailed + limiterFailed + ipcServerFailed + ipcClientFailed + supervisorFailed + pauseDialogFailed;
+                string report = $"{policyReport}{Environment.NewLine}{smReport}{Environment.NewLine}{guardReport}{Environment.NewLine}{limiterReport}{Environment.NewLine}{ipcServerReport}{Environment.NewLine}{ipcClientReport}{Environment.NewLine}{supervisorReport}{Environment.NewLine}{pauseDialogReport}{Environment.NewLine}>>> 全部测试汇总: 总计 {totalPassed + totalFailed} 项 | 通过 {totalPassed} | 失败 {totalFailed} <<<";
                 Console.WriteLine(report);
                 if (cmdArgs.Length > 2 && !string.IsNullOrWhiteSpace(cmdArgs[2]))
                 {
@@ -105,9 +106,10 @@ public partial class App : System.Windows.Application
                 var (stackPassed, stackFailed, stackReport) = Tests.FloatingWidgetStackTests.RunAll();
                 var (todoPassed, todoFailed, todoReport) = Tests.TodoMemoScheduleTests.RunAll();
                 var (alarmPassed, alarmFailed, alarmReport) = Tests.DesktopAlarmSchedulerTests.RunAll();
-                int totalPassed = stackPassed + todoPassed + alarmPassed;
-                int totalFailed = stackFailed + todoFailed + alarmFailed;
-                string report = $"{stackReport}{Environment.NewLine}{todoReport}{Environment.NewLine}{alarmReport}{Environment.NewLine}>>> 备忘、单闹钟与浮窗堆叠测试汇总: 总计 {totalPassed + totalFailed} 项 | 通过 {totalPassed} | 失败 {totalFailed} <<<";
+                var (menuPassed, menuFailed, menuReport) = Tests.ModernContextMenuTests.RunAll();
+                int totalPassed = stackPassed + todoPassed + alarmPassed + menuPassed;
+                int totalFailed = stackFailed + todoFailed + alarmFailed + menuFailed;
+                string report = $"{stackReport}{Environment.NewLine}{todoReport}{Environment.NewLine}{alarmReport}{Environment.NewLine}{menuReport}{Environment.NewLine}>>> 备忘、单闹钟、浮窗堆叠与菜单样式测试汇总: 总计 {totalPassed + totalFailed} 项 | 通过 {totalPassed} | 失败 {totalFailed} <<<";
                 Console.WriteLine(report);
                 if (cmdArgs.Length > 2 && !string.IsNullOrWhiteSpace(cmdArgs[2]))
                 {

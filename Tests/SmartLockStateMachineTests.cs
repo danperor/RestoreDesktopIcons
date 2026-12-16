@@ -302,7 +302,8 @@ internal static class SmartLockStateMachineTests
             ("T35_暂停时在途摄像头异步结果作废_不倒计时不锁屏_到期链路自愈", T35_InflightCameraResultInvalidatedByPauseAsync),
             ("T36_暂停时长边界钳制_无永久暂停_守护心跳快照契约与主循环假活自检", T36_PauseDurationClampingAndGuardStatusContractAsync),
             ("T37_摄像头占用与硬件失效只进入退化_绝不永久关闭_恢复后退化清除", T37_CameraDegradationNeverBecomesPermanentDisableAsync),
-            ("T38_唯一迁移入口合法性矩阵_关闭中_非法状态_非法触发源_待验拦截_到期门控", T38_UniqueTransitionEntryValidationMatrixAsync)
+            ("T38_唯一迁移入口合法性矩阵_关闭中_非法状态_非法触发源_待验拦截_到期门控", T38_UniqueTransitionEntryValidationMatrixAsync),
+            ("T39_离线守护暂停时长全档位到期恢复矩阵_精确截止_未到期不恢复_恰好到期即恢复_重设不累加", T39_PauseDurationDeadlineRecoveryMatrixAsync)
         };
 
         int passed = 0;
@@ -2102,6 +2103,84 @@ internal static class SmartLockStateMachineTests
         Assert(Validate(paused, guarding, null, SmartLockService.ProtectionTransitionTrigger.AutoExpired),
             "暂停但缺失截止时刻时必须按安全方向允许恢复");
         await Task.CompletedTask;
+    }
+
+    private static async Task T39_PauseDurationDeadlineRecoveryMatrixAsync()
+    {
+        // 离线守护（智能离席锁屏）限时暂停的“时间静态条件”全档位到期恢复矩阵：
+        // 覆盖最短 1 分钟(MinPauseMinutes)、常用档位与最长 24 小时(MaxPauseMinutes)，
+        // 逐一验证：截止时刻精确性、到期前 1ms 不恢复、恰好到期(now==deadline)即恢复、到期后必恢复、重设不累加。
+        int[] pauseMinutesMatrix = [1, 5, 15, 30, 60, 120, 240, 360, 720, SmartLockGuardLimits.MaxPauseMinutes];
+
+        var h = new FakeSmartLockHarness();
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(ownerVerify: false));
+
+        foreach (int minutes in pauseMinutesMatrix)
+        {
+            // A. 逐档位设置：截止必须精确等于“设置时刻 + 档位”，剩余必须精确等于该档位（无累计、无偏差）
+            DateTime setAt = h.UtcNow;
+            Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(minutes)),
+                $"{minutes} 分钟档位暂停必须被接受");
+            Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused,
+                $"{minutes} 分钟档位暂停后必须处于 Paused");
+
+            DateTime expectedDeadline = setAt.AddMinutes(minutes);
+            Assert(SmartLockService.PauseUntilUtc == expectedDeadline,
+                $"{minutes} 分钟档位截止必须精确等于设置时刻+档位：期望 {expectedDeadline:O}，实际 {SmartLockService.PauseUntilUtc:O}");
+            Assert(SmartLockService.PauseRemaining == TimeSpan.FromMinutes(minutes),
+                $"{minutes} 分钟档位设置瞬间剩余必须精确等于 {minutes} 分钟，实际 {SmartLockService.PauseRemaining}");
+
+            // B. 到期前 1 毫秒：静态门控必须拒绝自动恢复（未到期绝不提前恢复）
+            Assert(!SmartLockService.ValidateProtectionTransition(
+                    SmartLockProtectionState.Paused, SmartLockProtectionState.Guarding, null,
+                    SmartLockService.ProtectionTransitionTrigger.AutoExpired,
+                    expectedDeadline.AddMilliseconds(-1), expectedDeadline, isShuttingDown: false, isSensitiveActionPending: false),
+                $"{minutes} 分钟档位到期前 1ms 不得满足恢复条件");
+
+            // C. 恰好到期（now == deadline）：静态门控必须允许恢复（>= 边界含等号）
+            Assert(SmartLockService.ValidateProtectionTransition(
+                    SmartLockProtectionState.Paused, SmartLockProtectionState.Guarding, null,
+                    SmartLockService.ProtectionTransitionTrigger.AutoExpired,
+                    expectedDeadline, expectedDeadline, isShuttingDown: false, isSensitiveActionPending: false),
+                $"{minutes} 分钟档位恰好到期(now==deadline)必须满足恢复条件");
+
+            // D. 到期后 1 秒：静态门控必须允许恢复
+            Assert(SmartLockService.ValidateProtectionTransition(
+                    SmartLockProtectionState.Paused, SmartLockProtectionState.Guarding, null,
+                    SmartLockService.ProtectionTransitionTrigger.AutoExpired,
+                    expectedDeadline.AddSeconds(1), expectedDeadline, isShuttingDown: false, isSensitiveActionPending: false),
+                $"{minutes} 分钟档位到期后必须满足恢复条件");
+
+            // E. 端到端真实主循环：到期前 1ms 保持 Paused；恰好到期自动恢复 Guarding 并清空暂停痕迹
+            h.UtcNow = expectedDeadline.AddMilliseconds(-1);
+            await SmartLockService.ProcessMonitorTickAsync();
+            Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused,
+                $"{minutes} 分钟档位到期前 1ms 真实 Tick 必须保持 Paused");
+            Assert(SmartLockService.PauseRemaining is { } remainPre && remainPre > TimeSpan.Zero && remainPre <= TimeSpan.FromMilliseconds(1),
+                $"{minutes} 分钟档位到期前 1ms 剩余应钳制在 (0,1ms]，实际 {SmartLockService.PauseRemaining}");
+
+            h.UtcNow = expectedDeadline;
+            await SmartLockService.ProcessMonitorTickAsync();
+            Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding,
+                $"{minutes} 分钟档位恰好到期真实 Tick 必须自动恢复 Guarding");
+            Assert(SmartLockService.PauseUntilUtc is null && SmartLockService.PauseRemaining is null,
+                $"{minutes} 分钟档位到期恢复后暂停截止与剩余必须彻底清零");
+        }
+
+        // F. 重新设置暂停时长：大档位→小档位连续重设，每次都必须从“本次重设时刻”重新计算而非累加旧时长
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(ownerVerify: false));
+        int[] resetMinutes = [SmartLockGuardLimits.MaxPauseMinutes, 5, 60, 1];
+        foreach (int minutes in resetMinutes)
+        {
+            DateTime resetAt = h.UtcNow;
+            Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(minutes)),
+                $"重设为 {minutes} 分钟必须成功");
+            Assert(SmartLockService.PauseUntilUtc == resetAt.AddMinutes(minutes),
+                $"重设为 {minutes} 分钟截止必须从本次重设时刻重新计算而非累加：期望 {resetAt.AddMinutes(minutes):O}，实际 {SmartLockService.PauseUntilUtc:O}");
+            Assert(SmartLockService.PauseRemaining == TimeSpan.FromMinutes(minutes),
+                $"重设为 {minutes} 分钟后剩余必须等于新档位，实际 {SmartLockService.PauseRemaining}");
+            h.AdvanceSeconds(minutes * 60.0 / 3.0);
+        }
     }
 }
 #endif
