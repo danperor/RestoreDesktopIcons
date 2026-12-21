@@ -120,4 +120,19 @@ public class AppSettingsModel
     /// 是否在检测到非主人人脸拦截锁屏时自动抓拍留证（默认 false，显式开启）
     /// </summary>
     public bool SmartLockIntruderCaptureEnabled { get; set; } = false;
+
+    /// <summary>是否按「显示器组合 + 分辨率 + 缩放」在稳态下自动记忆桌面布局与图标尺寸（默认 true）</summary>
+    public bool AutoMemoryDesktopLayoutEnabled { get; set; } = true;
+
+    /// <summary>插拔显示器或修改分辨率后，是否自动原样恢复对应环境已记忆的桌面布局（默认 true）</summary>
+    public bool AutoSwitchLayoutOnDisplayChange { get; set; } = true;
+
+    /// <summary>是否开启晃动鼠标放大定位光标功能（默认 true）</summary>
+    public bool CursorShakeLocateEnabled { get; set; } = true;
+
+    /// <summary>晃动鼠标放大定位光标灵敏度档位（默认 Normal）</summary>
+    public CursorShakeSensitivity CursorShakeSensitivity { get; set; } = CursorShakeSensitivity.Normal;
+
+    /// <summary>晃动鼠标放大定位光标最大放大倍数（支持 3x / 4x / 5x，默认 4.0）</summary>
+    public double CursorShakeMaxScale { get; set; } = 4.0;
 }

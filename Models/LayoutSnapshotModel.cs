@@ -1,9 +1,15 @@
+using System.ComponentModel;
 using System.Text.Json.Serialization;
 
 namespace RestoreDesktopIcons.Models;
 
-public class LayoutSnapshotModel
+public class LayoutSnapshotModel : INotifyPropertyChanged
 {
+    private bool _isCurrentDesktopLayout;
+    private bool _isPinnedForCurrentTopology;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public Guid Id { get; set; } = Guid.NewGuid();
 
     public string Name { get; set; } = string.Empty;
@@ -14,21 +20,55 @@ public class LayoutSnapshotModel
 
     public uint ViewMode { get; set; } = 1;
 
+    /// <summary>桌面图标像素尺寸（来自 IFolderView2::GetViewModeAndIconSize，0 表示旧快照未记录）</summary>
+    public int IconSize { get; set; } = 0;
+
+    /// <summary>桌面文件夹标志（用于记录 FWF_SNAPTOGRID 等，null 表示旧快照未记录）</summary>
+    public uint? FolderFlags { get; set; }
+
     public int GridSpacingX { get; set; } = 0;
 
     public int GridSpacingY { get; set; } = 0;
 
     public List<IconItemModel> Icons { get; set; } = [];
 
-    /// <summary>
-    /// 桌面截图相对存储路径 (如 screenshots/{Id}.jpg，单屏或多屏拼接全景)
-    /// </summary>
     public string? ScreenshotPath { get; set; }
 
-    /// <summary>
-    /// 针对各个物理显示器的独立高清纯净截图相对存储路径 (键: 屏幕设备名如 \\.\DISPLAY1, 值: 相对路径)
-    /// </summary>
     public Dictionary<string, string> MonitorScreenshots { get; set; } = [];
+
+    /// <summary>
+    /// 是否与当前实时桌面完全一致（同拓扑 + 同图标数 + 同图标尺寸 + 全部图标位置吻合）
+    /// </summary>
+    [JsonIgnore]
+    public bool IsCurrentDesktopLayout
+    {
+        get => _isCurrentDesktopLayout;
+        set
+        {
+            if (_isCurrentDesktopLayout != value)
+            {
+                _isCurrentDesktopLayout = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsCurrentDesktopLayout)));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 是否被用户右键固定为当前屏幕环境的默认自动恢复布局
+    /// </summary>
+    [JsonIgnore]
+    public bool IsPinnedForCurrentTopology
+    {
+        get => _isPinnedForCurrentTopology;
+        set
+        {
+            if (_isPinnedForCurrentTopology != value)
+            {
+                _isPinnedForCurrentTopology = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsPinnedForCurrentTopology)));
+            }
+        }
+    }
 
     [JsonIgnore]
     public int IconCount => Icons.Count;

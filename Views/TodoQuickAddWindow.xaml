@@ -211,9 +211,9 @@
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="指定时间：" FontSize="12" Foreground="#475569" VerticalAlignment="Center" Margin="0,0,8,0"/>
                         <DatePicker x:Name="DpCustomDate" Width="136" Height="30" FontSize="12" VerticalContentAlignment="Center"/>
-                        <ComboBox x:Name="CmbCustomHour" Width="56" Height="30" FontSize="12" VerticalContentAlignment="Center" IsEditable="True" Margin="8,0,0,0"/>
+                        <ComboBox x:Name="CmbCustomHour" Width="62" Height="30" FontSize="12" VerticalContentAlignment="Center" IsEditable="True" Margin="8,0,0,0"/>
                         <TextBlock Text=":" FontSize="13" FontWeight="Bold" Foreground="#64748B" VerticalAlignment="Center" Margin="4,0"/>
-                        <ComboBox x:Name="CmbCustomMinute" Width="56" Height="30" FontSize="12" VerticalContentAlignment="Center" IsEditable="True"/>
+                        <ComboBox x:Name="CmbCustomMinute" Width="62" Height="30" FontSize="12" VerticalContentAlignment="Center" IsEditable="True"/>
                     </StackPanel>
                 </Border>
             </StackPanel>

@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using RestoreDesktopIcons.Models;
@@ -7,6 +6,9 @@ using RestoreDesktopIcons.Services;
 using RestoreDesktopIcons.Views;
 
 namespace RestoreDesktopIcons.ViewModels;
+
+public sealed record CursorShakeSensitivityOption(CursorShakeSensitivity Value, string Label);
+public sealed record CursorShakeScaleOption(double Value, string Label);
 
 public class MainViewModel : ViewModelBase
 {
@@ -28,6 +30,12 @@ public class MainViewModel : ViewModelBase
             if (SetProperty(ref _selectedSnapshot, value))
             {
                 OnPropertyChanged(nameof(CanRestoreOrDelete));
+                (RestoreLayoutCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (DeleteLayoutCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (RenameLayoutCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (ViewScreenshotCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (ViewSpecificScreenshotCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (PinSnapshotToCurrentTopologyCommand as RelayCommand)?.RaiseCanExecuteChanged();
             }
         }
     }
@@ -41,8 +49,11 @@ public class MainViewModel : ViewModelBase
             if (SetProperty(ref _isBusy, value))
             {
                 OnPropertyChanged(nameof(CanRestoreOrDelete));
+                OnPropertyChanged(nameof(CanUndoLastRestore));
                 (SaveLayoutCommand as RelayCommand)?.RaiseCanExecuteChanged();
                 (RestoreLayoutCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (UndoLastRestoreCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (PinSnapshotToCurrentTopologyCommand as RelayCommand)?.RaiseCanExecuteChanged();
                 (DeleteLayoutCommand as RelayCommand)?.RaiseCanExecuteChanged();
                 (RenameLayoutCommand as RelayCommand)?.RaiseCanExecuteChanged();
                 (RefreshStatusCommand as RelayCommand)?.RaiseCanExecuteChanged();
@@ -51,6 +62,8 @@ public class MainViewModel : ViewModelBase
     }
 
     public bool CanRestoreOrDelete => SelectedSnapshot != null && !IsBusy;
+
+    public bool CanUndoLastRestore => !IsBusy && DesktopLayoutProfileManager.HasUndoBackup;
 
     public bool IsAutoArrangeActive
     {
@@ -95,6 +108,87 @@ public class MainViewModel : ViewModelBase
                 ? $"运行中 · {delayText} · {trigger}"
                 : "空闲时自动隐藏桌面图标";
         }
+    }
+
+    public IReadOnlyList<CursorShakeSensitivityOption> CursorShakeSensitivityOptions { get; } =
+    [
+        new(CursorShakeSensitivity.Low, "低 (防误触)"),
+        new(CursorShakeSensitivity.Normal, "标准"),
+        new(CursorShakeSensitivity.High, "高灵敏")
+    ];
+
+    public IReadOnlyList<CursorShakeScaleOption> CursorShakeScaleOptions { get; } =
+    [
+        new(3.0, "3x"),
+        new(4.0, "4x"),
+        new(5.0, "5x")
+    ];
+
+    public bool IsCursorShakeLocateEnabled
+    {
+        get => CursorShakeLocateCoordinator.IsEnabled;
+        set
+        {
+            if (CursorShakeLocateCoordinator.IsEnabled != value)
+            {
+                CursorShakeLocateCoordinator.IsEnabled = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CursorShakeLocateSummary));
+            }
+        }
+    }
+
+    public CursorShakeSensitivity CursorShakeSensitivity
+    {
+        get => CursorShakeLocateCoordinator.Sensitivity;
+        set
+        {
+            if (CursorShakeLocateCoordinator.Sensitivity != value)
+            {
+                CursorShakeLocateCoordinator.Sensitivity = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CursorShakeLocateSummary));
+            }
+        }
+    }
+
+    public double CursorShakeMaxScale
+    {
+        get => SnapCursorShakeScalePreset(CursorShakeLocateCoordinator.MagnificationScale);
+        set
+        {
+            double clamped = CursorMagnifierAnimator.ClampScale(value);
+            if (Math.Abs(CursorShakeLocateCoordinator.MagnificationScale - clamped) >= 0.001)
+            {
+                CursorShakeLocateCoordinator.MagnificationScale = clamped;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CursorShakeLocateSummary));
+            }
+        }
+    }
+
+    public string CursorShakeLocateSummary
+    {
+        get
+        {
+            if (!CursorShakeLocateCoordinator.IsEnabled)
+                return "快晃鼠标原地放大定位指针";
+
+            string sensLabel = CursorShakeLocateCoordinator.Sensitivity switch
+            {
+                CursorShakeSensitivity.Low => "低灵敏",
+                CursorShakeSensitivity.High => "高灵敏",
+                _ => "标准"
+            };
+            return $"运行中 · {sensLabel} · {CursorShakeLocateCoordinator.MagnificationScale:0.#}x 放大";
+        }
+    }
+
+    private static double SnapCursorShakeScalePreset(double scale)
+    {
+        if (scale < 3.5) return 3.0;
+        if (scale < 4.5) return 4.0;
+        return 5.0;
     }
 
     public bool IsSmartLockEnabled => SmartLockService.IsProtectionActive;
@@ -221,8 +315,46 @@ public class MainViewModel : ViewModelBase
         }
     }
 
+    private bool _autoMemoryDesktopLayoutEnabled = true;
+    public bool AutoMemoryDesktopLayoutEnabled
+    {
+        get => _autoMemoryDesktopLayoutEnabled;
+        set
+        {
+            if (_autoMemoryDesktopLayoutEnabled != value)
+            {
+                _autoMemoryDesktopLayoutEnabled = value;
+                DesktopLayoutProfileManager.AutoMemoryEnabled = value;
+                OnPropertyChanged();
+                var settings = LayoutStorageService.LoadSettings();
+                settings.AutoMemoryDesktopLayoutEnabled = value;
+                LayoutStorageService.SaveSettings(settings);
+            }
+        }
+    }
+
+    private bool _autoSwitchLayoutOnDisplayChange = true;
+    public bool AutoSwitchLayoutOnDisplayChange
+    {
+        get => _autoSwitchLayoutOnDisplayChange;
+        set
+        {
+            if (_autoSwitchLayoutOnDisplayChange != value)
+            {
+                _autoSwitchLayoutOnDisplayChange = value;
+                DesktopLayoutProfileManager.AutoSwitchEnabled = value;
+                OnPropertyChanged();
+                var settings = LayoutStorageService.LoadSettings();
+                settings.AutoSwitchLayoutOnDisplayChange = value;
+                LayoutStorageService.SaveSettings(settings);
+            }
+        }
+    }
+
     public ICommand SaveLayoutCommand { get; }
     public ICommand RestoreLayoutCommand { get; }
+    public ICommand UndoLastRestoreCommand { get; }
+    public ICommand PinSnapshotToCurrentTopologyCommand { get; }
     public ICommand DeleteLayoutCommand { get; }
     public ICommand RenameLayoutCommand { get; }
     public ICommand ViewScreenshotCommand { get; }
@@ -237,6 +369,8 @@ public class MainViewModel : ViewModelBase
         AppLogger.Info("[Startup] MainViewModel 构造开始");
         SaveLayoutCommand = new RelayCommand(SaveLayout, () => !IsBusy);
         RestoreLayoutCommand = new RelayCommand(RestoreLayout, () => CanRestoreOrDelete);
+        UndoLastRestoreCommand = new RelayCommand(UndoLastRestore, () => CanUndoLastRestore);
+        PinSnapshotToCurrentTopologyCommand = new RelayCommand(PinSelectedSnapshotToCurrentTopology, () => CanRestoreOrDelete);
         DeleteLayoutCommand = new RelayCommand(DeleteLayout, () => CanRestoreOrDelete);
         RenameLayoutCommand = new RelayCommand(RenameLayout, () => CanRestoreOrDelete);
         ViewScreenshotCommand = new RelayCommand(ViewScreenshot, () => CanRestoreOrDelete);
@@ -250,13 +384,13 @@ public class MainViewModel : ViewModelBase
         });
 
         AppLogger.Info("[Startup] MainViewModel.LoadSettings 开始");
-        // 加载用户设置偏好
         var userSettings = LayoutStorageService.LoadSettings();
         _useRealDesktopCapture = userSettings.UseRealDesktopCapture;
+        _autoMemoryDesktopLayoutEnabled = userSettings.AutoMemoryDesktopLayoutEnabled;
+        _autoSwitchLayoutOnDisplayChange = userSettings.AutoSwitchLayoutOnDisplayChange;
         AppLogger.Info("[Startup] MainViewModel.LoadSettings 完成");
 
         AppLogger.Info("[Startup] MainViewModel.LoadSnapshots 开始");
-        // 加载历史快照
         var savedList = LayoutStorageService.LoadSnapshots();
         AppLogger.Info("[Startup] MainViewModel.LoadSnapshots 完成");
         foreach (var item in savedList)
@@ -273,7 +407,6 @@ public class MainViewModel : ViewModelBase
         RefreshStatus();
         AppLogger.Info("[Startup] MainViewModel.RefreshStatus 完成");
 
-        // 订阅自动隐藏状态变更以实时刷新 UI
         AutoHideCoordinator.StateChanged += () =>
         {
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
@@ -283,7 +416,17 @@ public class MainViewModel : ViewModelBase
             });
         };
 
-        // 订阅智能离席锁屏状态变更以实时刷新 UI
+        CursorShakeLocateCoordinator.StateChanged += () =>
+        {
+            System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+            {
+                OnPropertyChanged(nameof(IsCursorShakeLocateEnabled));
+                OnPropertyChanged(nameof(CursorShakeSensitivity));
+                OnPropertyChanged(nameof(CursorShakeMaxScale));
+                OnPropertyChanged(nameof(CursorShakeLocateSummary));
+            });
+        };
+
         SmartLockService.StateChanged += () =>
         {
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
@@ -295,7 +438,6 @@ public class MainViewModel : ViewModelBase
             });
         };
 
-        // 订阅信用守护备忘变更以实时刷新左侧栏摘要与开机自启状态
         RepaymentReminderService.StateChanged += () =>
         {
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
@@ -305,7 +447,6 @@ public class MainViewModel : ViewModelBase
             });
         };
 
-        // 订阅随手备忘变更以实时刷新左侧栏摘要
         TodoReminderService.StateChanged += () =>
         {
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
@@ -315,7 +456,6 @@ public class MainViewModel : ViewModelBase
             });
         };
 
-        // 订阅桌面图标显隐实时变更事件，实现 UI 指示灯与状态 0 延迟秒级响应
         DesktopIconVisibilityService.VisibilityChanged += (visible) =>
         {
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
@@ -324,12 +464,27 @@ public class MainViewModel : ViewModelBase
             });
         };
 
-        // 启动定时巡检（每 3 秒刷新自动排列指示灯与屏幕分辨率状态）
+        DesktopLayoutProfileManager.ProfilesChanged += () =>
+        {
+            System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+            {
+                OnPropertyChanged(nameof(CanUndoLastRestore));
+                (UndoLastRestoreCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                RefreshStatus();
+            });
+        };
+
         _statusTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(3)
         };
-        _statusTimer.Tick += (_, _) => RefreshStatus();
+        _statusTimer.Tick += (_, _) =>
+        {
+            if (System.Windows.Application.Current?.MainWindow?.IsVisible == true)
+            {
+                RefreshStatus();
+            }
+        };
         _statusTimer.Start();
         AppLogger.Info("[Startup] MainViewModel 构造完成");
     }
@@ -339,11 +494,18 @@ public class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(IsAutoStartupEnabled));
         OnPropertyChanged(nameof(IsAutoHideEnabled));
         OnPropertyChanged(nameof(AutoHideSummary));
+        OnPropertyChanged(nameof(IsCursorShakeLocateEnabled));
+        OnPropertyChanged(nameof(CursorShakeSensitivity));
+        OnPropertyChanged(nameof(CursorShakeMaxScale));
+        OnPropertyChanged(nameof(CursorShakeLocateSummary));
         OnPropertyChanged(nameof(IsSmartLockEnabled));
         OnPropertyChanged(nameof(SmartLockSummary));
         OnPropertyChanged(nameof(CreditGuardSummary));
         OnPropertyChanged(nameof(TodoGuardSummary));
         OnPropertyChanged(nameof(HasDueTodos));
+        OnPropertyChanged(nameof(CanUndoLastRestore));
+        (UndoLastRestoreCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        RefreshStatus();
     }
 
     public void RefreshStatus()
@@ -357,11 +519,32 @@ public class MainViewModel : ViewModelBase
                 var topo = TopologyService.GetCurrentTopology();
                 string summary = $"当前屏幕: {topo.Summary}";
 
+                // 轻量读取实时桌面图标坐标与 IconSize（不解析 .lnk，零磁盘 I/O）
+                var (liveIcons, liveIconSize) = DesktopShellCsWin32Service.CaptureLivePositionsLightweight();
+                Guid? pinnedId = DesktopLayoutProfileManager.GetPinnedSnapshotIdForTopology(topo);
+
                 System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
                     IsAutoArrangeActive = autoArrange;
                     AreIconsVisible = iconsVisible;
                     TopologySummary = summary;
+
+                    // 严格比对：只有【同拓扑 + 同图标个数 + 同 IconSize + 全部坐标吻合】且最新的那 1 条才标「✓ 当前」
+                    Guid? currentActiveMatchId = null;
+                    foreach (var snap in Snapshots)
+                    {
+                        if (currentActiveMatchId == null &&
+                            IsSnapshotMatchingCurrentDesktop(snap, topo, liveIcons, liveIconSize))
+                        {
+                            currentActiveMatchId = snap.Id;
+                        }
+                    }
+
+                    foreach (var snap in Snapshots)
+                    {
+                        snap.IsCurrentDesktopLayout = currentActiveMatchId.HasValue && snap.Id == currentActiveMatchId.Value;
+                        snap.IsPinnedForCurrentTopology = pinnedId.HasValue && snap.Id == pinnedId.Value;
+                    }
                 });
             }
             catch (Exception ex)
@@ -371,12 +554,59 @@ public class MainViewModel : ViewModelBase
         });
     }
 
+    private static bool IsSnapshotMatchingCurrentDesktop(
+        LayoutSnapshotModel snap,
+        DisplayTopologyModel currentTopo,
+        IReadOnlyList<(string ParsingName, string DisplayName, int X, int Y)> liveIcons,
+        int liveIconSize)
+    {
+        if (!snap.Topology.MatchesSameLayoutGeometry(currentTopo))
+            return false;
+
+        if (liveIcons.Count == 0 || snap.Icons.Count != liveIcons.Count)
+            return false;
+
+        if (snap.IconSize > 0 && liveIconSize > 0 && snap.IconSize != liveIconSize)
+            return false;
+
+        var liveByParsing = new Dictionary<string, (int X, int Y)>(liveIcons.Count, StringComparer.OrdinalIgnoreCase);
+        var liveByDisplay = new Dictionary<string, (int X, int Y)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var live in liveIcons)
+        {
+            if (!string.IsNullOrEmpty(live.ParsingName) && !liveByParsing.ContainsKey(live.ParsingName))
+                liveByParsing[live.ParsingName] = (live.X, live.Y);
+            if (!string.IsNullOrEmpty(live.DisplayName) && !liveByDisplay.ContainsKey(live.DisplayName))
+                liveByDisplay[live.DisplayName] = (live.X, live.Y);
+        }
+
+        const int tolerancePx = 6;
+        foreach (var saved in snap.Icons)
+        {
+            (int X, int Y) actual;
+            if (!string.IsNullOrEmpty(saved.ParsingName) && liveByParsing.TryGetValue(saved.ParsingName, out actual))
+            {
+                if (Math.Abs(actual.X - saved.X) > tolerancePx || Math.Abs(actual.Y - saved.Y) > tolerancePx)
+                    return false;
+            }
+            else if (!string.IsNullOrEmpty(saved.DisplayName) && liveByDisplay.TryGetValue(saved.DisplayName, out actual))
+            {
+                if (Math.Abs(actual.X - saved.X) > tolerancePx || Math.Abs(actual.Y - saved.Y) > tolerancePx)
+                    return false;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private async void SaveLayout()
     {
         if (IsBusy) return;
         IsBusy = true;
-        StatusMessage = "正在读取桌面图标并生成原生快照...";
+        StatusMessage = "正在读取桌面图标、图标尺寸并生成原生快照...";
         AutoHideCoordinator.Pause("保存快照");
 
         try
@@ -384,13 +614,11 @@ public class MainViewModel : ViewModelBase
             await Task.Run(() =>
             {
                 var topo = TopologyService.GetCurrentTopology();
-
-                // 截图安全保障：若桌面图标被隐藏，先临时恢复显示再截图
                 bool wasHidden = DesktopIconVisibilityService.EnsureIconsVisibleForCapture();
 
                 try
                 {
-                    var (icons, viewMode, spX, spY) = DesktopShellCsWin32Service.CaptureDesktopIcons();
+                    var (icons, viewMode, iconSize, spX, spY, folderFlags) = DesktopShellCsWin32Service.CaptureDesktopIconsFull();
 
                     if (icons.Count == 0)
                     {
@@ -415,6 +643,8 @@ public class MainViewModel : ViewModelBase
                         CreatedAt = DateTimeOffset.Now,
                         Topology = topo,
                         ViewMode = viewMode,
+                        IconSize = iconSize,
+                        FolderFlags = folderFlags,
                         GridSpacingX = spX,
                         GridSpacingY = spY,
                         Icons = icons,
@@ -424,18 +654,19 @@ public class MainViewModel : ViewModelBase
 
                     System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                     {
+                        foreach (var old in Snapshots) old.IsCurrentDesktopLayout = false;
+                        snapshot.IsCurrentDesktopLayout = true;
                         Snapshots.Insert(0, snapshot);
                         SelectedSnapshot = snapshot;
                         LayoutStorageService.SaveSnapshots(Snapshots.ToList());
-                        string engineDesc = UseRealDesktopCapture ? "原生图层穿透直取" : "纯净全息重构";
-                        string hiddenNote = wasHidden ? "（已自动临时恢复图标显示后截图）" : "";
-                        StatusMessage = $"成功保存布局快照「{snapshot.Name}」，包含 {icons.Count} 个图标（已使用【{engineDesc}】引擎生成截图）。{hiddenNote}";
+                        string sizeNote = iconSize > 0 ? $"，图标尺寸 {iconSize}px" : string.Empty;
+                        string hiddenNote = wasHidden ? "（已自动临时恢复图标显示后截图）" : string.Empty;
+                        StatusMessage = $"成功保存布局快照「{snapshot.Name}」，包含 {icons.Count} 个图标{sizeNote}。{hiddenNote}";
                         ClampedNotice = string.Empty;
                     });
                 }
                 finally
                 {
-                    // 截图完成后恢复图标隐藏状态
                     DesktopIconVisibilityService.RestoreHiddenStateAfterCapture(wasHidden);
                 }
             });
@@ -455,67 +686,78 @@ public class MainViewModel : ViewModelBase
     private async void RestoreLayout()
     {
         if (SelectedSnapshot == null || IsBusy) return;
+        await ExecuteRestoreCoreAsync(SelectedSnapshot, savePreRestoreUndoBackup: true);
+    }
+
+    private async void UndoLastRestore()
+    {
+        if (IsBusy) return;
+        var undoSnapshot = DesktopLayoutProfileManager.PopLastUndoBackup();
+        if (undoSnapshot == null)
+        {
+            StatusMessage = "当前没有可撤销的恢复前现场备份。";
+            return;
+        }
+
+        await ExecuteRestoreCoreAsync(undoSnapshot, savePreRestoreUndoBackup: false);
+    }
+
+    private async Task ExecuteRestoreCoreAsync(LayoutSnapshotModel targetSnapshot, bool savePreRestoreUndoBackup)
+    {
         IsBusy = true;
-        StatusMessage = "正在执行四维全息恢复...";
+        StatusMessage = $"正在原样恢复「{targetSnapshot.Name}」...";
         AutoHideCoordinator.Pause("恢复布局");
 
         try
         {
-            // 确保在执行图标恢复时，桌面图标已被显示，防止在隐藏模式下恢复位置异常
-            DesktopIconVisibilityService.ShowDesktopIcons();
-
-            var targetSnapshot = SelectedSnapshot;
             await Task.Run(() =>
             {
-                // 工业级灾备：恢复前自动保存当前现场快照，保障用户拥有 100% 无损撤销/回退后路
-                try
+                DesktopIconVisibilityService.EnsureIconsVisibleForCapture();
+
+                var currentTopo = TopologyService.GetCurrentTopology();
+
+                if (savePreRestoreUndoBackup)
                 {
-                    var currentTopo = TopologyService.GetCurrentTopology();
-                    var (currentIcons, currentViewMode, currentSpX, currentSpY) = DesktopShellCsWin32Service.CaptureDesktopIcons();
-                    if (currentIcons.Count > 0)
+                    try
                     {
-                        var autoBackupId = Guid.NewGuid();
-                        var (autoShot, autoMonitors) = ScreenCaptureService.CaptureDesktopMonitors(autoBackupId, currentTopo, currentIcons);
-                        var autoBackup = new LayoutSnapshotModel
+                        var (curIcons, curMode, curIconSize, curSpX, curSpY, curFlags) = DesktopShellCsWin32Service.CaptureDesktopIconsFull();
+                        if (curIcons.Count > 0)
                         {
-                            Id = autoBackupId,
-                            Name = $"[自动现场备份] 恢复前 ({DateTime.Now:yyyy-MM-dd HH:mm:ss})",
-                            CreatedAt = DateTimeOffset.Now,
-                            Topology = currentTopo,
-                            ViewMode = currentViewMode,
-                            GridSpacingX = currentSpX,
-                            GridSpacingY = currentSpY,
-                            Icons = currentIcons,
-                            ScreenshotPath = autoShot,
-                            MonitorScreenshots = autoMonitors
-                        };
-                        System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
-                        {
-                            Snapshots.Insert(0, autoBackup);
-                            LayoutStorageService.SaveSnapshots(Snapshots.ToList());
-                        });
-                        AppLogger.Info($"已自动创建恢复前现场灾备快照: {autoBackup.Name}");
+                            var undoBackup = new LayoutSnapshotModel
+                            {
+                                Id = Guid.NewGuid(),
+                                Name = $"[撤销备份] 恢复前 ({DateTime.Now:yyyy-MM-dd HH:mm:ss})",
+                                CreatedAt = DateTimeOffset.Now,
+                                Topology = currentTopo,
+                                ViewMode = curMode,
+                                IconSize = curIconSize,
+                                FolderFlags = curFlags,
+                                GridSpacingX = curSpX,
+                                GridSpacingY = curSpY,
+                                Icons = curIcons
+                            };
+                            DesktopLayoutProfileManager.PushPreRestoreUndoBackup(undoBackup);
+                            AppLogger.Info($"[Restore] 已保存恢复前现场至独立撤销栈 (图标数={curIcons.Count}, IconSize={curIconSize})");
+                        }
+                    }
+                    catch (Exception exBackup)
+                    {
+                        AppLogger.Warn("创建恢复前撤销备份失败 (不中断主恢复流程)", exBackup);
                     }
                 }
-                catch (Exception exBackup)
-                {
-                    AppLogger.Warn("创建现场灾备快照失败 (不中断主恢复流程)", exBackup);
-                }
 
-                var topo = TopologyService.GetCurrentTopology();
-                var (restoredCount, clampedCount, message) = DesktopShellCsWin32Service.RestoreDesktopIcons(targetSnapshot, topo);
+                var (restoredCount, clampedCount, message) = DesktopShellCsWin32Service.RestoreDesktopIcons(targetSnapshot, currentTopo);
+                DesktopLayoutProfileManager.NotifyManualRestoreCompleted();
 
                 System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
                     StatusMessage = message;
-                    if (clampedCount > 0)
-                    {
-                        ClampedNotice = $"[引力吸附防护生效: {clampedCount} 个幽灵图标已安全投影至屏幕工作区边缘]";
-                    }
-                    else
-                    {
-                        ClampedNotice = string.Empty;
-                    }
+                    ClampedNotice = clampedCount > 0
+                        ? $"[跨拓扑/防越界自适应生效: {clampedCount} 个图标已按当前屏幕网格自动映射，如有需要可点击「↩ 撤销」]"
+                        : string.Empty;
+                    OnPropertyChanged(nameof(CanUndoLastRestore));
+                    (UndoLastRestoreCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                    RefreshStatus();
                 });
             });
         }
@@ -531,6 +773,14 @@ public class MainViewModel : ViewModelBase
         }
     }
 
+    private void PinSelectedSnapshotToCurrentTopology()
+    {
+        if (SelectedSnapshot == null) return;
+        var topo = TopologyService.GetCurrentTopology();
+        DesktopLayoutProfileManager.PinSnapshotToCurrentTopology(SelectedSnapshot.Id, topo);
+        StatusMessage = $"已将「{SelectedSnapshot.Name}」设为当前显示环境（{topo.Summary}）的默认自动恢复布局。";
+        RefreshStatus();
+    }
 
     private void DeleteLayout()
     {
@@ -566,13 +816,11 @@ public class MainViewModel : ViewModelBase
 
         try
         {
-            // 简易直接的重命名输入框 (或者弹出对话框)
             var inputDialog = new Views.RenameDialog(SelectedSnapshot.Name);
             if (inputDialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(inputDialog.NewName))
             {
                 string oldName = SelectedSnapshot.Name;
                 SelectedSnapshot.Name = inputDialog.NewName.Trim();
-                // 触发列表刷新
                 int idx = Snapshots.IndexOf(SelectedSnapshot);
                 if (idx >= 0)
                 {
@@ -593,10 +841,7 @@ public class MainViewModel : ViewModelBase
         }
     }
 
-    private void ViewScreenshot()
-    {
-        ViewSpecificScreenshot(null);
-    }
+    private void ViewScreenshot() => ViewSpecificScreenshot(null);
 
     private void ViewSpecificScreenshot(object? param)
     {
@@ -607,7 +852,6 @@ public class MainViewModel : ViewModelBase
 
         if (!string.IsNullOrEmpty(tag))
         {
-            // 如果指定了屏幕参数（例如 DISPLAY1, DISPLAY2 或完整设备名）
             foreach (var kv in SelectedSnapshot.MonitorScreenshots)
             {
                 if (kv.Key.Contains(tag, StringComparison.OrdinalIgnoreCase) ||
@@ -623,18 +867,11 @@ public class MainViewModel : ViewModelBase
             }
         }
 
-        // 若未指定或未找到特定屏幕，则优先使用全景图或主图
         if (string.IsNullOrEmpty(targetPath))
-        {
             targetPath = SelectedSnapshot.FullScreenshotPath;
-        }
 
-        // 若全景图不存在但有分屏截图，打开第 1 个分屏截图
         if (string.IsNullOrEmpty(targetPath) || !System.IO.File.Exists(targetPath))
-        {
-            var all = SelectedSnapshot.GetAllExistingScreenshotFullPaths();
-            targetPath = all.FirstOrDefault();
-        }
+            targetPath = SelectedSnapshot.GetAllExistingScreenshotFullPaths().FirstOrDefault();
 
         if (!string.IsNullOrEmpty(targetPath) && System.IO.File.Exists(targetPath))
         {
@@ -663,9 +900,8 @@ public class MainViewModel : ViewModelBase
         {
             string dir = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "screenshots");
             if (!System.IO.Directory.Exists(dir))
-            {
                 System.IO.Directory.CreateDirectory(dir);
-            }
+
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
             {
                 FileName = dir,
@@ -702,4 +938,3 @@ public class MainViewModel : ViewModelBase
         }
     }
 }
-

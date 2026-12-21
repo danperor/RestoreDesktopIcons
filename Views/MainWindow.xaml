@@ -5,8 +5,8 @@
         xmlns:views="clr-namespace:RestoreDesktopIcons.Views"
         Title="Windows 桌面图标守护程序 (DesktopIconTool)"
         Icon="/app.png"
-        Height="590" Width="1000"
-        MinWidth="860" MinHeight="480"
+        Height="590" Width="1040"
+        MinWidth="880" MinHeight="480"
         WindowStartupLocation="CenterScreen"
         Background="#F1F5F9"
         FontFamily="Microsoft YaHei UI"
@@ -19,7 +19,6 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVisConverter"/>
 
-        <!-- ========== 现代按钮基础模板 ========== -->
         <Style x:Key="ModernButtonBase" TargetType="{x:Type Button}">
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
@@ -64,7 +63,6 @@
             </Setter>
         </Style>
 
-        <!-- 主操作: 保存 -->
         <Style x:Key="SaveButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernButtonBase}">
             <Setter Property="Background">
                 <Setter.Value>
@@ -77,7 +75,6 @@
             <Setter Property="Foreground" Value="#FFFFFF"/>
         </Style>
 
-        <!-- 主操作: 恢复 -->
         <Style x:Key="RestoreButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernButtonBase}">
             <Setter Property="Background">
                 <Setter.Value>
@@ -90,7 +87,6 @@
             <Setter Property="Foreground" Value="#FFFFFF"/>
         </Style>
 
-        <!-- 次级工具按钮 -->
         <Style x:Key="ToolButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernButtonBase}">
             <Setter Property="Background" Value="#FFFFFF"/>
             <Setter Property="BorderThickness" Value="1"/>
@@ -100,7 +96,6 @@
             <Setter Property="Padding" Value="11,6"/>
         </Style>
 
-        <!-- 侧边栏底部工具按钮 -->
         <Style x:Key="SidebarFooterButtonStyle" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="#F8FAFC"/>
             <Setter Property="BorderBrush" Value="#E2E8F0"/>
@@ -136,7 +131,6 @@
             </Setter>
         </Style>
 
-        <!-- 侧边栏点击入口按钮（无边框透明载体，保留悬停反馈） -->
         <Style x:Key="SidebarCardActionButtonStyle" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderThickness" Value="0"/>
@@ -161,7 +155,6 @@
             </Setter>
         </Style>
 
-        <!-- 状态栏可点击小胶囊按钮 -->
         <Style x:Key="StatusPillButtonStyle" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderThickness" Value="0"/>
@@ -183,7 +176,6 @@
             </Setter>
         </Style>
 
-        <!-- 现代滑动开关 (ToggleSwitch) -->
         <Style x:Key="ModernToggleSwitchStyle" TargetType="{x:Type CheckBox}">
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
@@ -222,7 +214,6 @@
             </Setter>
         </Style>
 
-        <!-- ========== 数据表头 ========== -->
         <Style TargetType="{x:Type DataGridColumnHeader}">
             <Setter Property="Background" Value="#F8FAFC"/>
             <Setter Property="Foreground" Value="#64748B"/>
@@ -234,7 +225,6 @@
             <Setter Property="BorderThickness" Value="0,0,1,2"/>
         </Style>
 
-        <!-- ========== 数据行：重点强化选中状态 ========== -->
         <Style TargetType="{x:Type DataGridRow}">
             <Setter Property="Background" Value="#FFFFFF"/>
             <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
@@ -257,7 +247,6 @@
             </Style.Triggers>
         </Style>
 
-        <!-- ========== 数据单元格 ========== -->
         <Style TargetType="{x:Type DataGridCell}">
             <Setter Property="Padding" Value="12,8"/>
             <Setter Property="BorderThickness" Value="0"/>
@@ -284,23 +273,20 @@
 
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="240"/><!-- 左侧：导航与后台守护中心 -->
-            <ColumnDefinition Width="*"/>  <!-- 右侧：桌面布局快照主工作区 -->
+            <ColumnDefinition Width="240"/>
+            <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
 
-        <!-- ================================================================== -->
-        <!--                    左侧边栏：导航与后台守护中心                       -->
-        <!-- ================================================================== -->
+        <!-- 左侧边栏：导航与后台守护中心 -->
         <Border Grid.Column="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="0,0,1,0">
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/><!-- 品牌头 -->
-                    <RowDefinition Height="Auto"/><!-- 核心视图入口 -->
-                    <RowDefinition Height="*"/>   <!-- 后台守护模块卡片列表 -->
-                    <RowDefinition Height="Auto"/><!-- 底部系统偏好与日志工具 -->
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <!-- 1. 顶部品牌标识 -->
                 <Border Grid.Row="0" Padding="16,14,16,12" BorderBrush="#F1F5F9" BorderThickness="0,0,0,1">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Image Source="/app.png" Width="28" Height="28" RenderOptions.BitmapScalingMode="HighQuality" Margin="0,0,10,0"/>
@@ -311,7 +297,6 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 2. 主视图标签（当前选中） -->
                 <Border Grid.Row="1" Margin="12,12,12,6" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="8" Padding="11,9">
                     <DockPanel LastChildFill="False">
                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
@@ -324,7 +309,6 @@
                     </DockPanel>
                 </Border>
 
-                <!-- 3. 后台守护中心（支持未来无缝扩展更多子模块） -->
                 <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="12,6,12,8">
                     <StackPanel>
                         <TextBlock Text="后台守护中心" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" Margin="4,4,0,8"/>
@@ -484,8 +468,8 @@
                             </Button>
                         </Border>
 
-                        <!-- 模块卡片 3：桌面图标自动隐藏 -->
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10">
+                        <!-- 模块卡片 4：桌面图标自动隐藏 -->
+                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
                             <StackPanel>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -519,10 +503,77 @@
                                 </TextBlock>
                             </StackPanel>
                         </Border>
+
+                        <!-- 模块卡片 5：晃动放大鼠标 -->
+                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10">
+                            <StackPanel>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="🖱" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                        <TextBlock Text="晃动放大鼠标" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                                    </StackPanel>
+
+                                    <CheckBox Grid.Column="1"
+                                              Style="{StaticResource ModernToggleSwitchStyle}"
+                                              IsChecked="{Binding IsCursorShakeLocateEnabled}"
+                                              ToolTip="快速来回晃动鼠标时原地弹性放大定位指针；&#x0a;基于 Raw Input 只读监听，平时 0 渲染占用、0 鼠标卡顿，自动避让全屏应用与拖拽操作。"/>
+                                </Grid>
+
+                                <TextBlock Text="{Binding CursorShakeLocateSummary}" FontSize="11" Margin="0,6,0,0" TextTrimming="CharacterEllipsis">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="#64748B"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsCursorShakeLocateEnabled}" Value="True">
+                                                    <Setter Property="Foreground" Value="#15803D"/>
+                                                    <Setter Property="FontWeight" Value="Medium"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+
+                                <Grid Margin="0,8,0,0"
+                                      Visibility="{Binding IsCursorShakeLocateEnabled, Converter={StaticResource BoolToVisConverter}}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.35*"/>
+                                        <ColumnDefinition Width="6"/>
+                                        <ColumnDefinition Width="0.65*"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="灵敏度" FontSize="10.5" Foreground="#64748B" Margin="1,0,0,3"/>
+                                        <ComboBox Height="26"
+                                                  FontSize="11.5"
+                                                  ItemsSource="{Binding CursorShakeSensitivityOptions}"
+                                                  DisplayMemberPath="Label"
+                                                  SelectedValuePath="Value"
+                                                  SelectedValue="{Binding CursorShakeSensitivity, Mode=TwoWay}"
+                                                  ToolTip="调整触发放大定位所需的晃动幅度与折返次数"/>
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="放大倍数" FontSize="10.5" Foreground="#64748B" Margin="1,0,0,3"/>
+                                        <ComboBox Height="26"
+                                                  FontSize="11.5"
+                                                  ItemsSource="{Binding CursorShakeScaleOptions}"
+                                                  DisplayMemberPath="Label"
+                                                  SelectedValuePath="Value"
+                                                  SelectedValue="{Binding CursorShakeMaxScale, Mode=TwoWay}"
+                                                  ToolTip="设置光标晃动定位时的最大放大倍数"/>
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- 4. 底部轻量偏好与系统工具 -->
+                <!-- 底部偏好与工具 -->
                 <Border Grid.Row="3" Padding="14,10,14,12" BorderBrush="#F1F5F9" BorderThickness="0,1,0,0" Background="#FAFBFC">
                     <StackPanel>
                         <CheckBox Content="📸 原生穿透截屏 (推荐)"
@@ -533,8 +584,18 @@
                         <CheckBox Content="🚀 开机自启动托盘守护"
                                   IsChecked="{Binding IsAutoStartupEnabled}"
                                   FontSize="11.5" Foreground="#475569"
-                                  Margin="0,0,0,10"
+                                  Margin="0,0,0,6"
                                   ToolTip="开机后自动静默常驻右下角托盘，保障桌面隐藏、离席锁屏与信用提醒持续生效"/>
+                        <CheckBox Content="🧠 记忆各屏幕/分辨率布局"
+                                  IsChecked="{Binding AutoMemoryDesktopLayoutEnabled}"
+                                  FontSize="11.5" Foreground="#475569"
+                                  Margin="0,0,0,6"
+                                  ToolTip="在桌面稳态时静默记住当前显示器组合、分辨率与图标大小，切换乱排瞬间绝不覆盖好档案"/>
+                        <CheckBox Content="🔄 换屏/改分辨率自动恢复"
+                                  IsChecked="{Binding AutoSwitchLayoutOnDisplayChange}"
+                                  FontSize="11.5" Foreground="#475569"
+                                  Margin="0,0,0,10"
+                                  ToolTip="插拔外接显示器或修改分辨率后，等待桌面就绪自动原样恢复对应环境的图标大小与位置"/>
 
                         <UniformGrid Columns="2">
                             <Button Content="📂 截图目录"
@@ -553,20 +614,18 @@
             </Grid>
         </Border>
 
-        <!-- ================================================================== -->
-        <!--                    右侧主工作区：桌面布局快照管理                     -->
-        <!-- ================================================================== -->
+        <!-- 右侧主工作区：桌面布局快照管理 -->
         <Grid Grid.Column="1" Margin="16,14,16,12">
             <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/><!-- 0: 精简主操作栏 -->
-                <RowDefinition Height="Auto"/><!-- 1: 桌面实时环境状态栏 -->
-                <RowDefinition Height="Auto"/><!-- 2: 自动排列警告横幅 -->
-                <RowDefinition Height="Auto"/><!-- 3: 引力吸附通知横幅 -->
-                <RowDefinition Height="*"/>   <!-- 4: 快照列表 -->
-                <RowDefinition Height="Auto"/><!-- 5: 底部状态栏 -->
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- ====== 0. 精简操作工具栏（仅保留布局快照核心操作，告别拥挤裁切） ====== -->
+            <!-- 0. 主操作工具栏 -->
             <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,9">
                 <Border.Effect>
                     <DropShadowEffect ShadowDepth="1" BlurRadius="5" Opacity="0.06" Color="#000000"/>
@@ -575,11 +634,15 @@
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                         <Button Content="💾 保存当前布局" Style="{StaticResource SaveButtonStyle}"
                                 Command="{Binding SaveLayoutCommand}"
-                                ToolTip="抓取当前桌面所有图标坐标并保存为快照&#x0a;（含桌面原生截图，支持多屏独立存档）"
+                                ToolTip="抓取当前桌面所有图标坐标与图标尺寸并保存为快照&#x0a;（含桌面原生截图，支持多屏独立存档）"
                                 Margin="0,0,8,0"/>
                         <Button Content="🔄 恢复选中布局" Style="{StaticResource RestoreButtonStyle}"
                                 Command="{Binding RestoreLayoutCommand}"
-                                ToolTip="将桌面图标恢复至选中快照&#x0a;（恢复前自动创建现场安全备份）"/>
+                                ToolTip="将桌面图标大小与坐标恢复至选中快照&#x0a;（恢复前自动保留撤销点，支持一键撤销）"
+                                Margin="0,0,8,0"/>
+                        <Button Content="↩ 撤销" Style="{StaticResource ToolButtonStyle}"
+                                Command="{Binding UndoLastRestoreCommand}"
+                                ToolTip="一键撤回上一次布局恢复，回到恢复前的桌面现场"/>
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
@@ -596,7 +659,7 @@
                 </DockPanel>
             </Border>
 
-            <!-- ====== 1. 桌面实时环境状态栏（完整显示多屏拓扑，不再被复选框挤压） ====== -->
+            <!-- 1. 桌面实时环境状态栏 -->
             <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="12,7" Margin="0,0,0,9">
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -605,7 +668,6 @@
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 
-                    <!-- 自动排列状态 -->
                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                         <Ellipse Width="8" Height="8" Margin="0,0,6,0" VerticalAlignment="Center">
                             <Ellipse.Style>
@@ -637,7 +699,6 @@
                         <Border Width="1" Background="#E2E8F0" Margin="14,2" Height="14" VerticalAlignment="Center"/>
                     </StackPanel>
 
-                    <!-- 桌面图标显隐（点击可直接切换） -->
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Style="{StaticResource StatusPillButtonStyle}"
                                 Command="{Binding ToggleDesktopIconsCommand}"
@@ -675,7 +736,6 @@
                         <Border Width="1" Background="#E2E8F0" Margin="10,2,14,2" Height="14" VerticalAlignment="Center"/>
                     </StackPanel>
 
-                    <!-- 屏幕拓扑 -->
                     <DockPanel Grid.Column="2" LastChildFill="True" VerticalAlignment="Center">
                         <TextBlock DockPanel.Dock="Left" Text="🖥" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
                         <TextBlock Text="{Binding TopologySummary}"
@@ -688,20 +748,20 @@
                 </Grid>
             </Border>
 
-            <!-- ====== 2. 自动排列警告横幅 ====== -->
+            <!-- 2. 自动排列警告横幅 -->
             <Border Grid.Row="2" Background="#FEF3C7" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,8"
                     Visibility="{Binding IsAutoArrangeActive, Converter={StaticResource BoolToVisConverter}}">
                 <TextBlock Text="⚠️ 当前桌面已勾选【自动排列图标】！在此模式下恢复操作会被系统强制重排覆盖。请先在桌面右键 → 查看 → 取消勾选【自动排列图标】。"
                            Foreground="#92400E" FontWeight="SemiBold" TextWrapping="Wrap" FontSize="12"/>
             </Border>
 
-            <!-- ====== 3. 引力吸附通知横幅 ====== -->
+            <!-- 3. 跨拓扑/引力吸附通知横幅 -->
             <Border Grid.Row="3" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,8"
                     Visibility="{Binding HasClampedNotice, Converter={StaticResource BoolToVisConverter}}">
                 <TextBlock Text="{Binding ClampedNotice}" Foreground="#1E40AF" FontWeight="SemiBold" FontSize="12"/>
             </Border>
 
-            <!-- ====== 4. 布局快照列表（优化列宽与 DPI 适配，杜绝文字截断） ====== -->
+            <!-- 4. 布局快照列表 -->
             <Border Grid.Row="4" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
                 <Border.Effect>
                     <DropShadowEffect ShadowDepth="1" BlurRadius="5" Opacity="0.06" Color="#000000"/>
@@ -723,6 +783,7 @@
                     <DataGrid.ContextMenu>
                         <ContextMenu>
                             <MenuItem Header="🔄  恢复此布局" Command="{Binding RestoreLayoutCommand}" FontWeight="Bold"/>
+                            <MenuItem Header="📌  设为当前屏幕环境默认布局" Command="{Binding PinSnapshotToCurrentTopologyCommand}"/>
                             <Separator/>
                             <MenuItem Header="🖼  查看桌面截图 (并排全景)" Command="{Binding ViewScreenshotCommand}"/>
                             <MenuItem Header="🖥  查看主屏截图 (DISPLAY1)" Command="{Binding ViewSpecificScreenshotCommand}" CommandParameter="DISPLAY1"/>
@@ -735,18 +796,47 @@
                         </ContextMenu>
                     </DataGrid.ContextMenu>
                     <DataGrid.Columns>
-                        <DataGridTextColumn Header="快照名称" Binding="{Binding Name}" Width="2*" MinWidth="170">
-                            <DataGridTextColumn.ElementStyle>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="FontWeight" Value="Medium"/>
-                                    <Setter Property="Foreground" Value="#0F172A"/>
-                                    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-                                    <Setter Property="ToolTip" Value="{Binding Name}"/>
-                                </Style>
-                            </DataGridTextColumn.ElementStyle>
-                        </DataGridTextColumn>
+                        <!-- 快照名称 + 精确状态徽标（✓ 当前 / 📌 默认） -->
+                        <DataGridTemplateColumn Header="快照名称" Width="1.7*" MinWidth="185">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <DockPanel LastChildFill="True">
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
+                                            <Border Background="#DCFCE7"
+                                                    BorderBrush="#86EFAC"
+                                                    BorderThickness="1"
+                                                    CornerRadius="9"
+                                                    Padding="6,1"
+                                                    Margin="0,0,4,0"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="{Binding IsCurrentDesktopLayout, Converter={StaticResource BoolToVisConverter}}"
+                                                    ToolTip="与当前实时桌面的屏幕拓扑、图标数量、图标大小及全部坐标完全一致">
+                                                <TextBlock Text="✓ 当前" FontSize="10.5" FontWeight="SemiBold" Foreground="#15803D"/>
+                                            </Border>
+                                            <Border Background="#EFF6FF"
+                                                    BorderBrush="#93C5FD"
+                                                    BorderThickness="1"
+                                                    CornerRadius="9"
+                                                    Padding="6,1"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="{Binding IsPinnedForCurrentTopology, Converter={StaticResource BoolToVisConverter}}"
+                                                    ToolTip="已设为当前屏幕环境的默认自动恢复布局">
+                                                <TextBlock Text="📌 默认" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8"/>
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock Text="{Binding Name}"
+                                                   FontWeight="Medium"
+                                                   Foreground="#0F172A"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center"
+                                                   ToolTip="{Binding Name}"/>
+                                    </DockPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
 
-                        <DataGridTextColumn Header="屏幕拓扑" Binding="{Binding TopologySummary}" Width="1.5*" MinWidth="145">
+                        <!-- 屏幕拓扑（完整显示不挤压） -->
+                        <DataGridTextColumn Header="屏幕拓扑" Binding="{Binding TopologySummary}" Width="1.7*" MinWidth="195">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="Foreground" Value="#64748B"/>
@@ -756,7 +846,7 @@
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
 
-                        <DataGridTextColumn Header="图标数" Binding="{Binding IconCount}" Width="74">
+                        <DataGridTextColumn Header="图标数" Binding="{Binding IconCount}" Width="66">
                             <DataGridTextColumn.HeaderStyle>
                                 <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
                                     <Setter Property="HorizontalContentAlignment" Value="Center"/>
@@ -771,7 +861,7 @@
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
 
-                        <DataGridTemplateColumn Header="截图预览" Width="106">
+                        <DataGridTemplateColumn Header="截图预览" Width="98">
                             <DataGridTemplateColumn.HeaderStyle>
                                 <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
                                     <Setter Property="HorizontalContentAlignment" Value="Center"/>
@@ -813,7 +903,7 @@
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
 
-                        <DataGridTextColumn Header="保存时间" Binding="{Binding FormattedTime}" Width="148">
+                        <DataGridTextColumn Header="保存时间" Binding="{Binding FormattedTime}" Width="144">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock">
                                     <Setter Property="Foreground" Value="#94A3B8"/>
@@ -825,7 +915,7 @@
                 </DataGrid>
             </Border>
 
-            <!-- ====== 5. 底部状态栏 ====== -->
+            <!-- 5. 底部状态栏 -->
             <Border Grid.Row="5" Margin="2,8,2,0">
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -836,7 +926,7 @@
                     <TextBlock Grid.Column="0" FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center">
                         <Run Text="共 "/>
                         <Run Text="{Binding Snapshots.Count, Mode=OneWay}" FontWeight="SemiBold" Foreground="#64748B"/>
-                        <Run Text=" 个快照 · 双击快照行可快速恢复，右键可分屏查看截图"/>
+                        <Run Text=" 个快照 · 双击快照行可快速恢复，右键可分屏查看截图或设为默认"/>
                     </TextBlock>
                     <TextBlock Grid.Column="1" Text="{Binding StatusMessage}"
                                Foreground="#475569" FontSize="11.5"

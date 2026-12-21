@@ -184,12 +184,12 @@
                               Click="HotkeySetting_Changed"
                               ToolTip="可选开启全局快捷键，随时随地一键呼出 3 秒速记条（默认关闭，零冲突）"/>
                     <ComboBox x:Name="CmbHotkeyModifiers"
-                              Width="104" Height="27" FontSize="11.5"
+                              Width="116" Height="27" FontSize="11.5"
                               Margin="8,0,4,0" VerticalContentAlignment="Center"
                               SelectionChanged="HotkeyCombo_SelectionChanged"/>
                     <TextBlock Text="+" FontSize="12" FontWeight="Bold" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,4,0"/>
                     <ComboBox x:Name="CmbHotkeyKey"
-                              Width="58" Height="27" FontSize="11.5"
+                              Width="62" Height="27" FontSize="11.5"
                               VerticalContentAlignment="Center"
                               SelectionChanged="HotkeyCombo_SelectionChanged"/>
                 </StackPanel>

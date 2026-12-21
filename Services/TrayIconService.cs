@@ -6,10 +6,6 @@ using RestoreDesktopIcons.Models;
 
 namespace RestoreDesktopIcons.Services;
 
-/// <summary>
-/// 系统托盘图标与上下文菜单服务：
-/// 提供任务栏右下角托盘常驻、状态展示、快捷菜单控制及后台静默守护。
-/// </summary>
 [SupportedOSPlatform("windows6.0.6000")]
 public static class TrayIconService
 {
@@ -23,6 +19,7 @@ public static class TrayIconService
     private static ToolStripMenuItem? _desktopClickItem;
     private static ToolStripMenuItem? _triggerMenu;
     private static ToolStripMenuItem? _delayMenu;
+    private static ToolStripMenuItem? _cursorShakeItem;
     private static ToolStripMenuItem? _autoStartupItem;
     private static ToolStripMenuItem? _wakeSnoozedItem;
     private static ToolStripMenuItem? _todoQuickAddItem;
@@ -40,7 +37,6 @@ public static class TrayIconService
             Font = new Font("Microsoft YaHei UI", 9f)
         };
 
-        // 1. 显示主界面
         var showMainItem = new ToolStripMenuItem("🪟 显示主界面", null, (_, _) => ShowMainWindow())
         {
             Name = ModernTrayMenuRenderer.PrimaryItemName,
@@ -48,7 +44,6 @@ public static class TrayIconService
         };
         _contextMenu.Items.Add(showMainItem);
 
-        // 1.0 随手备忘守护（高频入口：快速记一笔 + 管理 + 一键唤出浮窗）
         _todoQuickAddItem = new ToolStripMenuItem("⚡ 快速记一笔...", null, (_, _) =>
         {
             TodoReminderService.OpenQuickAddWindow();
@@ -70,7 +65,6 @@ public static class TrayIconService
         };
         _contextMenu.Items.Add(_todoPeekItem);
 
-        // 1.1 智能离席锁屏（独立子界面入口 + 只读状态与限时暂停）
         _smartLockConfigItem = new ToolStripMenuItem("🔒 智能离席锁屏配置...", null, (_, _) =>
         {
             bool hasUnread = IntruderEvidenceService.GetUnreadCount() > 0;
@@ -125,7 +119,6 @@ public static class TrayIconService
         _contextMenu.Items.Add(_smartLockResumeItem);
         _contextMenu.Opening += (_, _) => UpdateMenuStates();
 
-        // 1.2 信用守护备忘（独立插件式入口）
         _contextMenu.Items.Add(new ToolStripMenuItem("✨ 信用满分守护...", null, (_, _) =>
         {
             RepaymentReminderService.OpenConfigWindow();
@@ -141,7 +134,6 @@ public static class TrayIconService
 
         _contextMenu.Items.Add(new ToolStripSeparator());
 
-        // 2. 启用自动隐藏图标开关
         _autoHideItem = new ToolStripMenuItem("⏱ 启用自动隐藏图标", null, (_, _) =>
         {
             AutoHideCoordinator.IsEnabled = !AutoHideCoordinator.IsEnabled;
@@ -149,7 +141,6 @@ public static class TrayIconService
         });
         _contextMenu.Items.Add(_autoHideItem);
 
-        // 3. 等待时间子菜单
         _delayMenu = new ToolStripMenuItem("⏳ 隐藏等待时间");
         int[] delayOptions = [3, 5, 10, 30, 60, 300];
         foreach (int sec in delayOptions)
@@ -168,7 +159,6 @@ public static class TrayIconService
         }
         _contextMenu.Items.Add(_delayMenu);
 
-        // 4. 点击桌面恢复图标
         _desktopClickItem = new ToolStripMenuItem("🖱 点击桌面恢复显示", null, (_, _) =>
         {
             AutoHideCoordinator.ShowOnDesktopClick = !AutoHideCoordinator.ShowOnDesktopClick;
@@ -176,35 +166,43 @@ public static class TrayIconService
         });
         _contextMenu.Items.Add(_desktopClickItem);
 
-        // 5. 唤醒触发手势子菜单
         _triggerMenu = new ToolStripMenuItem("🎯 唤醒触发手势");
 
         var doubleClickItem = new ToolStripMenuItem("鼠标左键双击 (推荐防误触)", null, (_, _) =>
         {
             AutoHideCoordinator.TriggerMode = DesktopTriggerMode.LeftDoubleClick;
             UpdateMenuStates();
-        }) { Tag = DesktopTriggerMode.LeftDoubleClick };
+        })
+        { Tag = DesktopTriggerMode.LeftDoubleClick };
         _triggerMenu.DropDownItems.Add(doubleClickItem);
 
         var singleClickItem = new ToolStripMenuItem("鼠标左键单击 (原版行为)", null, (_, _) =>
         {
             AutoHideCoordinator.TriggerMode = DesktopTriggerMode.LeftSingleClick;
             UpdateMenuStates();
-        }) { Tag = DesktopTriggerMode.LeftSingleClick };
+        })
+        { Tag = DesktopTriggerMode.LeftSingleClick };
         _triggerMenu.DropDownItems.Add(singleClickItem);
 
         var anyClickItem = new ToolStripMenuItem("任意按键单击 (左/中/右键)", null, (_, _) =>
         {
             AutoHideCoordinator.TriggerMode = DesktopTriggerMode.AnyClick;
             UpdateMenuStates();
-        }) { Tag = DesktopTriggerMode.AnyClick };
+        })
+        { Tag = DesktopTriggerMode.AnyClick };
         _triggerMenu.DropDownItems.Add(anyClickItem);
 
         _contextMenu.Items.Add(_triggerMenu);
 
+        _cursorShakeItem = new ToolStripMenuItem("🖱 晃动放大鼠标定位", null, (_, _) =>
+        {
+            CursorShakeLocateCoordinator.IsEnabled = !CursorShakeLocateCoordinator.IsEnabled;
+            UpdateMenuStates();
+        });
+        _contextMenu.Items.Add(_cursorShakeItem);
+
         _contextMenu.Items.Add(new ToolStripSeparator());
 
-        // 6. 手动显示/隐藏图标
         _contextMenu.Items.Add(new ToolStripMenuItem("👁 立即显示桌面图标", null, (_, _) =>
         {
             DesktopIconVisibilityService.ShowDesktopIcons();
@@ -216,7 +214,6 @@ public static class TrayIconService
 
         _contextMenu.Items.Add(new ToolStripSeparator());
 
-        // 7. 开机自启动
         _autoStartupItem = new ToolStripMenuItem("🚀 开机自动启动", null, (_, _) =>
         {
             bool current = AutoStartupHelper.IsAutoStartupEnabled();
@@ -227,7 +224,6 @@ public static class TrayIconService
 
         _contextMenu.Items.Add(new ToolStripSeparator());
 
-        // 8. 退出程序
         var exitItem = new ToolStripMenuItem("❌ 退出守护程序", null, (_, _) =>
         {
             if (SmartLockService.IsOwnerVerificationPending)
@@ -243,10 +239,8 @@ public static class TrayIconService
         };
         _contextMenu.Items.Add(exitItem);
 
-        // 应用现代 Fluent 风格外观渲染（不改变任何业务逻辑）
         new ModernTrayMenuRenderer().AttachToMenu(_contextMenu);
 
-        // 提取程序主图标
         Icon appIcon = ExtractApplicationIcon();
 
         AppLogger.Info("[Startup] NotifyIcon 构造开始");
@@ -278,6 +272,7 @@ public static class TrayIconService
         };
 
         AutoHideCoordinator.StateChanged += UpdateMenuStates;
+        CursorShakeLocateCoordinator.StateChanged += UpdateMenuStates;
         SmartLockService.StateChanged += UpdateMenuStates;
         SmartLockService.StatusTicked += UpdateMenuStates;
         SmartLockService.UnreadIntruderDetectedOnUnlock += OnUnreadIntruderDetectedOnUnlock;
@@ -351,6 +346,9 @@ public static class TrayIconService
 
         if (_autoHideItem != null)
             _autoHideItem.Checked = AutoHideCoordinator.IsEnabled;
+
+        if (_cursorShakeItem != null)
+            _cursorShakeItem.Checked = CursorShakeLocateCoordinator.IsEnabled;
 
         bool isSmartLockPaused = SmartLockService.ProtectionState == SmartLockProtectionState.Paused;
         TimeSpan pauseRemaining = SmartLockService.PauseRemaining ?? TimeSpan.Zero;
@@ -503,6 +501,7 @@ public static class TrayIconService
     {
         AppLogger.Info("[Tray] 用户通过托盘右键菜单选择退出程序");
         AutoHideCoordinator.StateChanged -= UpdateMenuStates;
+        CursorShakeLocateCoordinator.StateChanged -= UpdateMenuStates;
         SmartLockService.StateChanged -= UpdateMenuStates;
         SmartLockService.StatusTicked -= UpdateMenuStates;
         SmartLockService.UnreadIntruderDetectedOnUnlock -= OnUnreadIntruderDetectedOnUnlock;
@@ -524,13 +523,14 @@ public static class TrayIconService
         }
 
         DesktopInteractionHook.Stop();
+        CursorShakeLocateCoordinator.Shutdown();
+        DesktopLayoutProfileManager.Shutdown();
         FloatingWidgetHostCoordinator.ShutdownAll();
         SmartLockService.Shutdown();
         RepaymentReminderService.Shutdown();
         TodoReminderService.Shutdown();
         DesktopAlarmHost.Shutdown();
 
-        // 显式确保退出前将隐藏的桌面图标强制还原
         EmergencyRecoveryService.RestoreDesktopIconsIfHidden("托盘菜单退出");
         EmergencyRecoveryService.MarkCleanExit();
 
@@ -546,14 +546,12 @@ public static class TrayIconService
     {
         try
         {
-            // 1. 优先加载本地专属设计的 Fluent 风格高清 app.ico (根据系统 DPI 自动适配 16x16 / 24x24 / 32x32)
             string localIco = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico");
             if (File.Exists(localIco))
             {
                 return new Icon(localIco, SystemInformation.SmallIconSize);
             }
 
-            // 2. 尝试从嵌入式资源中提取
             var resStream = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/app.ico"))?.Stream;
             if (resStream != null)
             {
@@ -563,7 +561,6 @@ public static class TrayIconService
                 }
             }
 
-            // 3. 兜底提取 exe 内嵌图标
             string? exePath = Environment.ProcessPath;
             if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
             {
