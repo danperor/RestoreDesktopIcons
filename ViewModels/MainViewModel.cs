@@ -7,6 +7,8 @@ using RestoreDesktopIcons.Views;
 
 namespace RestoreDesktopIcons.ViewModels;
 
+public sealed record AutoHideDelayOption(int Seconds, string Label);
+public sealed record AutoHideTriggerOption(DesktopTriggerMode Value, string Label);
 public sealed record CursorShakeSensitivityOption(CursorShakeSensitivity Value, string Label);
 public sealed record CursorShakeScaleOption(double Value, string Label);
 
@@ -68,7 +70,13 @@ public class MainViewModel : ViewModelBase
     public bool IsAutoArrangeActive
     {
         get => _isAutoArrangeActive;
-        set => SetProperty(ref _isAutoArrangeActive, value);
+        set
+        {
+            if (SetProperty(ref _isAutoArrangeActive, value))
+            {
+                OnPropertyChanged(nameof(DesktopLayoutSummary));
+            }
+        }
     }
 
     public bool AreIconsVisible
@@ -76,6 +84,15 @@ public class MainViewModel : ViewModelBase
         get => _areIconsVisible;
         set => SetProperty(ref _areIconsVisible, value);
     }
+
+    public IReadOnlyList<AutoHideDelayOption> AutoHideDelayOptions { get; }
+
+    public IReadOnlyList<AutoHideTriggerOption> AutoHideTriggerOptions { get; } =
+    [
+        new(DesktopTriggerMode.LeftDoubleClick, "鼠标左键双击 (推荐防误触)"),
+        new(DesktopTriggerMode.LeftSingleClick, "鼠标左键单击"),
+        new(DesktopTriggerMode.AnyClick, "任意按键单击 (左/中/右键)")
+    ];
 
     public bool IsAutoHideEnabled
     {
@@ -86,10 +103,58 @@ public class MainViewModel : ViewModelBase
             {
                 AutoHideCoordinator.IsEnabled = value;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(CanConfigureAutoHideTrigger));
+                OnPropertyChanged(nameof(AutoHideSummary));
+                OnPropertyChanged(nameof(DesktopLayoutSummary));
+            }
+        }
+    }
+
+    public int AutoHideDelaySeconds
+    {
+        get => AutoHideCoordinator.DelaySeconds;
+        set
+        {
+            if (AutoHideCoordinator.DelaySeconds != value)
+            {
+                AutoHideCoordinator.DelaySeconds = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(AutoHideSummary));
+                OnPropertyChanged(nameof(DesktopLayoutSummary));
+            }
+        }
+    }
+
+    public bool ShowIconsOnDesktopClick
+    {
+        get => AutoHideCoordinator.ShowOnDesktopClick;
+        set
+        {
+            if (AutoHideCoordinator.ShowOnDesktopClick != value)
+            {
+                AutoHideCoordinator.ShowOnDesktopClick = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CanConfigureAutoHideTrigger));
                 OnPropertyChanged(nameof(AutoHideSummary));
             }
         }
     }
+
+    public DesktopTriggerMode AutoHideTriggerMode
+    {
+        get => AutoHideCoordinator.TriggerMode;
+        set
+        {
+            if (AutoHideCoordinator.TriggerMode != value)
+            {
+                AutoHideCoordinator.TriggerMode = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(AutoHideSummary));
+            }
+        }
+    }
+
+    public bool CanConfigureAutoHideTrigger => IsAutoHideEnabled && ShowIconsOnDesktopClick;
 
     public string AutoHideSummary
     {
@@ -204,7 +269,7 @@ public class MainViewModel : ViewModelBase
             if (SmartLockService.ProtectionState == SmartLockProtectionState.Paused)
             {
                 TimeSpan remaining = SmartLockService.PauseRemaining ?? TimeSpan.Zero;
-                return $"已暂停 {remaining.Hours:00}:{remaining.Minutes:00}:{remaining.Seconds:00} · 到期自动恢复";
+                return $"已暂停 {(int)remaining.TotalHours:00}:{remaining.Minutes:00}:{remaining.Seconds:00} · 到期自动恢复";
             }
 
             int sec = SmartLockService.IdleThresholdSeconds;
@@ -219,6 +284,31 @@ public class MainViewModel : ViewModelBase
                     : $"认主守护 · 默认首检 {idleText}{backoffSuffix}";
             }
             return $"守护中 · 默认首检 {idleText}";
+        }
+    }
+
+    public string DesktopLayoutSummary
+    {
+        get
+        {
+            if (IsAutoArrangeActive)
+                return $"⚠ 自动排列已开启 · {Snapshots.Count} 个快照";
+
+            string snapshotPart = Snapshots.Count > 0
+                ? $"{Snapshots.Count} 个快照"
+                : "暂无快照";
+
+            if (AutoHideCoordinator.IsEnabled)
+            {
+                string delayText = AutoHideCoordinator.DelaySeconds >= 60 && AutoHideCoordinator.DelaySeconds % 60 == 0
+                    ? $"{AutoHideCoordinator.DelaySeconds / 60}分钟"
+                    : $"{AutoHideCoordinator.DelaySeconds}秒";
+                return $"{snapshotPart} · 自动隐藏开({delayText})";
+            }
+
+            return Snapshots.Count > 0
+                ? $"{snapshotPart} · {(AutoSwitchLayoutOnDisplayChange ? "换屏自动恢复" : "手动恢复")}"
+                : "布局快照与空闲自动隐藏";
         }
     }
 
@@ -344,6 +434,7 @@ public class MainViewModel : ViewModelBase
                 _autoSwitchLayoutOnDisplayChange = value;
                 DesktopLayoutProfileManager.AutoSwitchEnabled = value;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(DesktopLayoutSummary));
                 var settings = LayoutStorageService.LoadSettings();
                 settings.AutoSwitchLayoutOnDisplayChange = value;
                 LayoutStorageService.SaveSettings(settings);
@@ -367,6 +458,26 @@ public class MainViewModel : ViewModelBase
     public MainViewModel()
     {
         AppLogger.Info("[Startup] MainViewModel 构造开始");
+        var delayList = new List<AutoHideDelayOption>
+        {
+            new(3, "3 秒"),
+            new(5, "5 秒"),
+            new(10, "10 秒"),
+            new(30, "30 秒"),
+            new(60, "1 分钟"),
+            new(300, "5 分钟")
+        };
+        int currentDelay = AutoHideCoordinator.DelaySeconds;
+        if (delayList.All(x => x.Seconds != currentDelay))
+        {
+            string customLabel = currentDelay >= 60 && currentDelay % 60 == 0
+                ? $"{currentDelay / 60} 分钟"
+                : $"{currentDelay} 秒";
+            delayList.Add(new AutoHideDelayOption(currentDelay, customLabel));
+            delayList.Sort((a, b) => a.Seconds.CompareTo(b.Seconds));
+        }
+        AutoHideDelayOptions = delayList;
+
         SaveLayoutCommand = new RelayCommand(SaveLayout, () => !IsBusy);
         RestoreLayoutCommand = new RelayCommand(RestoreLayout, () => CanRestoreOrDelete);
         UndoLastRestoreCommand = new RelayCommand(UndoLastRestore, () => CanUndoLastRestore);
@@ -391,6 +502,7 @@ public class MainViewModel : ViewModelBase
         AppLogger.Info("[Startup] MainViewModel.LoadSettings 完成");
 
         AppLogger.Info("[Startup] MainViewModel.LoadSnapshots 开始");
+        Snapshots.CollectionChanged += (_, _) => OnPropertyChanged(nameof(DesktopLayoutSummary));
         var savedList = LayoutStorageService.LoadSnapshots();
         AppLogger.Info("[Startup] MainViewModel.LoadSnapshots 完成");
         foreach (var item in savedList)
@@ -412,7 +524,12 @@ public class MainViewModel : ViewModelBase
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
             {
                 OnPropertyChanged(nameof(IsAutoHideEnabled));
+                OnPropertyChanged(nameof(AutoHideDelaySeconds));
+                OnPropertyChanged(nameof(ShowIconsOnDesktopClick));
+                OnPropertyChanged(nameof(AutoHideTriggerMode));
+                OnPropertyChanged(nameof(CanConfigureAutoHideTrigger));
                 OnPropertyChanged(nameof(AutoHideSummary));
+                OnPropertyChanged(nameof(DesktopLayoutSummary));
             });
         };
 
@@ -480,7 +597,9 @@ public class MainViewModel : ViewModelBase
         };
         _statusTimer.Tick += (_, _) =>
         {
-            if (System.Windows.Application.Current?.MainWindow?.IsVisible == true)
+            var app = System.Windows.Application.Current;
+            if (app?.MainWindow?.IsVisible == true ||
+                app?.Windows.OfType<DesktopLayoutConfigWindow>().Any(w => w.IsVisible) == true)
             {
                 RefreshStatus();
             }
@@ -493,13 +612,20 @@ public class MainViewModel : ViewModelBase
     {
         OnPropertyChanged(nameof(IsAutoStartupEnabled));
         OnPropertyChanged(nameof(IsAutoHideEnabled));
+        OnPropertyChanged(nameof(AutoHideDelaySeconds));
+        OnPropertyChanged(nameof(ShowIconsOnDesktopClick));
+        OnPropertyChanged(nameof(AutoHideTriggerMode));
+        OnPropertyChanged(nameof(CanConfigureAutoHideTrigger));
         OnPropertyChanged(nameof(AutoHideSummary));
         OnPropertyChanged(nameof(IsCursorShakeLocateEnabled));
         OnPropertyChanged(nameof(CursorShakeSensitivity));
         OnPropertyChanged(nameof(CursorShakeMaxScale));
         OnPropertyChanged(nameof(CursorShakeLocateSummary));
         OnPropertyChanged(nameof(IsSmartLockEnabled));
+        OnPropertyChanged(nameof(IsSmartLockGuarding));
+        OnPropertyChanged(nameof(IsSmartLockPaused));
         OnPropertyChanged(nameof(SmartLockSummary));
+        OnPropertyChanged(nameof(DesktopLayoutSummary));
         OnPropertyChanged(nameof(CreditGuardSummary));
         OnPropertyChanged(nameof(TodoGuardSummary));
         OnPropertyChanged(nameof(HasDueTodos));
@@ -816,7 +942,10 @@ public class MainViewModel : ViewModelBase
 
         try
         {
-            var inputDialog = new Views.RenameDialog(SelectedSnapshot.Name);
+            var activeOwner = System.Windows.Application.Current?.Windows
+                .OfType<System.Windows.Window>()
+                .FirstOrDefault(w => w.IsActive && w.IsVisible);
+            var inputDialog = new Views.RenameDialog(SelectedSnapshot.Name, activeOwner);
             if (inputDialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(inputDialog.NewName))
             {
                 string oldName = SelectedSnapshot.Name;

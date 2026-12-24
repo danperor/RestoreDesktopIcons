@@ -1,0 +1,723 @@
+#if DEBUG
+using System.Runtime.Versioning;
+using System.Text;
+using RestoreDesktopIcons.Models;
+using RestoreDesktopIcons.Services;
+
+namespace RestoreDesktopIcons.Tests;
+
+/// <summary>
+/// 晃动鼠标放大定位光标（Shake-to-Locate Cursor）单元测试：
+/// 覆盖纯晃动算法、三档单调区分度、保活/缩回/冷却、点击快收、混合 DPI Hotspot 对齐及绝对坐标过滤。
+/// </summary>
+[SupportedOSPlatform("windows6.0.6000")]
+internal static class CursorShakeLocateTests
+{
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+
+    private static void AssertNear(double actual, double expected, string message, double eps = 0.001)
+    {
+        if (Math.Abs(actual - expected) > eps)
+            throw new InvalidOperationException($"{message} (expected={expected:F4}, actual={actual:F4})");
+    }
+
+    public static (int Passed, int Failed, string Report) RunAll()
+    {
+        var tests = new (string Name, Action Run)[]
+        {
+            ("C01_单向高速跨屏甩动绝不误触发", C01_HighSpeedUnidirectionalFlingNeverTriggers),
+            ("C02_微小手抖多次反转绝不误触发", C02_MicroJitterNeverTriggers),
+            ("C03_标准左右与上下及斜向快速晃动精准触发", C03_HorizontalVerticalAndDiagonalShakesTrigger),
+            ("C04_三档灵敏度参数严格单调且具清晰区分度", C04_SensitivityTiersAreMonotonicAndDistinct),
+            ("C05_持续晃动保活续期_停晃平滑缩回隐藏并进入冷却", C05_KeepAliveSmoothShrinkAndCooldown),
+            ("C06_放大与保持期间点击鼠标立即快收且无跳变不卡死", C06_ClickTriggersFastShrinkWithoutJumpOrStuck),
+            ("C07_混合DPI与负坐标副屏Hotspot对齐物理坐标精确性", C07_MixedDpiHotspotAlignmentMath),
+            ("C08_绝对坐标输入标记安全过滤且不触发晃动", C08_AbsoluteCoordinateFramesFilteredSafely),
+            ("C09_最大化普通窗口不被误判全屏_真无边框全屏准确拦截", C09_MaximizedStandardWindowNotFullscreenAndTrueFullscreenBlocked),
+            ("C10_缩回期与点击快收后轻微移动绝不二次反弹", C10_NoStaleReTriggerDuringShrinkOrAfterClickShrink),
+            ("C11_缩回中途重新晃动反向弹起透明度连续无归零闪烁", C11_ReBounceDuringShrinkPreservesSmoothOpacityAndScale),
+            ("C12_拖拽丢弃样本防止松手误触发且不破坏冷却期", C12_DiscardSamplesPreventsDragReleaseFalseTriggerAndKeepsCooldown),
+            ("C13_高敏副轴弧度微抖绝不顶掉已达标主轴", T_MinorAxisWobbleNeverHijacksPassingPrimaryAxis),
+            ("C14_高敏正常平移加微调与停顿办公操作绝不误触", T_HighSensitivityRejectsGlidePlusJitterAndPausedWork),
+            ("C15_低敏自然人手节奏大幅晃动稳定触发且拒绝轻晃", T_LowSensitivityTriggersAtNaturalHumanPace),
+            ("C16_画圈与斜向轻晃精准触发", T_CircularAndDiagonalShakesTriggerSmoothly),
+            ("C17_高频8000Hz采样4ms合桶控长且检出一致", T_HighPollingRateCoalescingCapsBucketsAndDetects)
+        };
+
+        int passed = 0;
+        int failed = 0;
+        var sb = new StringBuilder();
+        sb.AppendLine("============================================================");
+        sb.AppendLine($"CursorShakeLocate 晃动放大定位光标单元测试报告 ({DateTime.Now:yyyy-MM-dd HH:mm:ss})");
+        sb.AppendLine("============================================================");
+
+        foreach (var (name, run) in tests)
+        {
+            try
+            {
+                run();
+                passed++;
+                sb.AppendLine($"[PASS] {name}");
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                sb.AppendLine($"[FAIL] {name}");
+                sb.AppendLine($"       -> {ex.Message}");
+            }
+        }
+
+        sb.AppendLine("------------------------------------------------------------");
+        sb.AppendLine($"晃动定位光标测试总计: {tests.Length} 项 | 通过: {passed} | 失败: {failed}");
+        sb.AppendLine("============================================================");
+        return (passed, failed, sb.ToString());
+    }
+
+    private static bool FeedStrokes(
+        CursorShakeDetector detector,
+        long startMs,
+        int stepMs,
+        IReadOnlyList<(int Dx, int Dy)> strokes)
+    {
+        bool triggered = false;
+        long t = startMs;
+        foreach (var (dx, dy) in strokes)
+        {
+            if (detector.RecordMove(t, dx, dy, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                triggered = true;
+            }
+            t += stepMs;
+        }
+        return triggered;
+    }
+
+    private static void C01_HighSpeedUnidirectionalFlingNeverTriggers()
+    {
+        foreach (var sens in new[] { CursorShakeSensitivity.Low, CursorShakeSensitivity.Normal, CursorShakeSensitivity.High })
+        {
+            var detector = new CursorShakeDetector(sens);
+            // 250ms 内持续向右高速跨屏甩动 2000px（20 帧 × 100px）
+            long t = 1000;
+            for (int i = 0; i < 20; i++)
+            {
+                var evt = detector.RecordMove(t, 100, 0, isCurrentlyActive: false);
+                Assert(evt == CursorShakeEvent.None, $"[{sens}] 纯直线高速右甩第 {i} 帧不应触发");
+                t += 12;
+            }
+
+            // 带 2px 传感器噪点的单向高速斜甩也不得误触发
+            detector.Reset();
+            t = 2000;
+            for (int i = 0; i < 25; i++)
+            {
+                int noise = (i % 2 == 0) ? 2 : -2;
+                var evt = detector.RecordMove(t, 90, noise, isCurrentlyActive: false);
+                Assert(evt == CursorShakeEvent.None, $"[{sens}] 带微噪单向甩动第 {i} 帧不应触发");
+                t += 10;
+            }
+
+            // 大幅甩动后夹杂小幅反回弹（小于 MinSegmentDistance）仍不得误触发
+            detector.Reset();
+            t = 3000;
+            for (int i = 0; i < 12; i++)
+            {
+                Assert(detector.RecordMove(t, 200, 0, false) == CursorShakeEvent.None, $"[{sens}] 前向段不应触发");
+                t += 15;
+                Assert(detector.RecordMove(t, -10, 0, false) == CursorShakeEvent.None, $"[{sens}] 微弱回弹不应触发");
+                t += 15;
+            }
+        }
+    }
+
+    private static void C02_MicroJitterNeverTriggers()
+    {
+        foreach (var sens in new[] { CursorShakeSensitivity.Low, CursorShakeSensitivity.Normal, CursorShakeSensitivity.High })
+        {
+            var detector = new CursorShakeDetector(sens);
+            int jitterAmp = detector.Parameters.MinSegmentDistance - 2; // 严格小于当前档位最小折返行程
+            long t = 1000;
+
+            for (int i = 0; i < 20; i++)
+            {
+                int dx = (i % 2 == 0) ? jitterAmp : -jitterAmp;
+                int dy = (i % 2 == 0) ? -jitterAmp / 2 : jitterAmp / 2;
+                var evt = detector.RecordMove(t, dx, dy, isCurrentlyActive: false);
+                Assert(evt == CursorShakeEvent.None, $"[{sens}] 单段 {jitterAmp}px 手部微抖不应触发");
+                t += 18;
+            }
+        }
+    }
+
+    private static void C03_HorizontalVerticalAndDiagonalShakesTrigger()
+    {
+        // 标准水平晃动：5 段 × 100px = 4 次折返、500px 行程
+        var horizDetector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool horiz = FeedStrokes(horizDetector, 1000, 60,
+        [
+            (100, 0), (-100, 0), (100, 0), (-100, 0), (100, 0)
+        ]);
+        Assert(horiz, "标准水平快速晃动应精准触发");
+
+        // 标准垂直晃动：拆分成多帧 1000Hz 级别小包模拟真实鼠标采样
+        var vertDetector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool vertTriggered = false;
+        long t = 1000;
+        for (int seg = 0; seg < 5; seg++)
+        {
+            int dir = (seg % 2 == 0) ? 1 : -1;
+            for (int sub = 0; sub < 5; sub++)
+            {
+                if (vertDetector.RecordMove(t, 0, dir * 20, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+                {
+                    vertTriggered = true;
+                }
+                t += 10;
+            }
+        }
+        Assert(vertTriggered, "标准垂直快速晃动（多帧细分采样）应精准触发");
+
+        // 斜向晃动
+        var diagDetector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool diag = FeedStrokes(diagDetector, 1000, 65,
+        [
+            (100, 100), (-100, -100), (100, 100), (-100, -100), (100, 100)
+        ]);
+        Assert(diag, "标准斜向快速晃动应精准触发");
+    }
+
+    private static void C04_SensitivityTiersAreMonotonicAndDistinct()
+    {
+        var high = CursorShakeParameters.ForSensitivity(CursorShakeSensitivity.High);
+        var normal = CursorShakeParameters.ForSensitivity(CursorShakeSensitivity.Normal);
+        var low = CursorShakeParameters.ForSensitivity(CursorShakeSensitivity.Low);
+
+        Assert(high.RequiredReversals < normal.RequiredReversals && normal.RequiredReversals < low.RequiredReversals,
+            "折返次数阈值应满足 High < Normal < Low");
+        Assert(high.WindowMs < normal.WindowMs && normal.WindowMs < low.WindowMs,
+            "时间窗应随所需折返段数按人体工学节奏匹配满足 High < Normal < Low");
+        Assert(high.MinSegmentDistance < normal.MinSegmentDistance && normal.MinSegmentDistance < low.MinSegmentDistance,
+            "单段最小位移应满足 High < Normal < Low");
+        Assert(high.MinOscillationDistance < normal.MinOscillationDistance && normal.MinOscillationDistance < low.MinOscillationDistance,
+            "真实往返振荡距离应满足 High < Normal < Low");
+        Assert(high.MinTotalDistance < normal.MinTotalDistance && normal.MinTotalDistance < low.MinTotalDistance,
+            "累计有效位移应满足 High < Normal < Low");
+        Assert(high.MinOscillationSpeed < normal.MinOscillationSpeed && normal.MinOscillationSpeed < low.MinOscillationSpeed,
+            "最低振荡速度门槛应满足 High < Normal < Low");
+
+        // 序列 A：4 段 × 90px（3 次折返，360px）-> 仅 High 触发
+        (int Dx, int Dy)[] seqA = [(90, 0), (-90, 0), (90, 0), (-90, 0)];
+        Assert(FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.High), 1000, 60, seqA),
+            "序列 A 应触发 High");
+        Assert(!FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.Normal), 1000, 60, seqA),
+            "序列 A 不应触发 Normal");
+        Assert(!FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.Low), 1000, 60, seqA),
+            "序列 A 不应触发 Low");
+
+        // 序列 B：5 段 × 100px（4 次折返，500px）-> High 与 Normal 触发，Low 不触发
+        (int Dx, int Dy)[] seqB = [(100, 0), (-100, 0), (100, 0), (-100, 0), (100, 0)];
+        Assert(FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.High), 1000, 60, seqB),
+            "序列 B 应触发 High");
+        Assert(FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.Normal), 1000, 60, seqB),
+            "序列 B 应触发 Normal");
+        Assert(!FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.Low), 1000, 60, seqB),
+            "序列 B 不应触发 Low");
+
+        // 序列 C：6 段 × 120px（5 次折返，720px）-> 三档全部触发
+        (int Dx, int Dy)[] seqC = [(120, 0), (-120, 0), (120, 0), (-120, 0), (120, 0), (-120, 0)];
+        Assert(FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.High), 1000, 50, seqC),
+            "序列 C 应触发 High");
+        Assert(FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.Normal), 1000, 50, seqC),
+            "序列 C 应触发 Normal");
+        Assert(FeedStrokes(new CursorShakeDetector(CursorShakeSensitivity.Low), 1000, 50, seqC),
+            "序列 C 应触发 Low");
+    }
+
+    private static void C05_KeepAliveSmoothShrinkAndCooldown()
+    {
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        var animator = new CursorMagnifierAnimator { TargetScale = 4.0 };
+
+        // 验证倍数安全夹紧 [2.0, 6.0]
+        AssertNear(CursorMagnifierAnimator.ClampScale(0.5), 2.0, "低于下限应夹紧至 2.0");
+        AssertNear(CursorMagnifierAnimator.ClampScale(9.9), 6.0, "高于上限应夹紧至 6.0");
+        AssertNear(CursorMagnifierAnimator.ClampScale(double.NaN), 4.0, "NaN 应回落至 4.0");
+
+        // 1. t=1000..1240 触发标准晃动
+        long t = 1000;
+        CursorShakeEvent last = CursorShakeEvent.None;
+        foreach (int dx in new[] { 100, -100, 100, -100, 100 })
+        {
+            last = detector.RecordMove(t, dx, 0, isCurrentlyActive: false);
+            t += 60;
+        }
+        Assert(last == CursorShakeEvent.Triggered, "初始晃动应触发 Triggered");
+        long triggerAt = 1240;
+        animator.TriggerShake(triggerAt);
+        long initialHoldUntil = animator.HoldUntilMs;
+        AssertNear(initialHoldUntil, triggerAt + CursorMagnifierAnimator.HoldDurationMs, "初始保活期应为 300ms");
+
+        var expanding = animator.Update(triggerAt + 75);
+        Assert(expanding.Phase == CursorMagnifierPhase.Expanding && expanding.Scale > 1.5,
+            "放大中段应处于 Expanding 且比例显著大于 1.0");
+
+        // 2. 停顿 180ms 后继续晃动 -> 触发 KeepAlive 并延长 HoldUntilMs
+        long keepAliveAt = triggerAt + 180;
+        var ka = detector.RecordMove(keepAliveAt, -100, 0, isCurrentlyActive: true);
+        Assert(ka == CursorShakeEvent.KeepAlive, "放大期间新有效折返应产生 KeepAlive");
+        animator.ExtendHold(keepAliveAt);
+        Assert(animator.HoldUntilMs > initialHoldUntil, "KeepAlive 必须刷新延长 HoldUntilMs");
+        AssertNear(animator.HoldUntilMs, keepAliveAt + CursorMagnifierAnimator.HoldDurationMs, "延长后保活截止时间精确");
+
+        // 3. 停手后的轻微 2px 漂移不得继续延长保活
+        var drift = detector.RecordMove(keepAliveAt + 120, 2, 0, isCurrentlyActive: true);
+        Assert(drift == CursorShakeEvent.None, "停手后的 2px 微漂移不应续期保活");
+
+        // 4. 在 HoldUntilMs - 10ms 仍应保持 Holding @ 4.0x
+        var holding = animator.Update(animator.HoldUntilMs - 10);
+        Assert(holding.Phase == CursorMagnifierPhase.Holding, "未过保活期应处于 Holding");
+        AssertNear(holding.Scale, 4.0, "Holding 期间缩放应稳居目标倍数 4.0x");
+
+        // 5. 超过保活期进入 Shrinking (220ms)，结束后回到 1.0x 并 Hidden
+        long shrinkStart = animator.HoldUntilMs;
+        var shrinkMid = animator.Update(shrinkStart + 110);
+        Assert(shrinkMid.Phase == CursorMagnifierPhase.Shrinking && shrinkMid.Scale > 1.0 && shrinkMid.Scale < 4.0,
+            "常规缩回中段应平滑过渡于 (1.0, 4.0)");
+
+        var hidden = animator.Update(shrinkStart + CursorMagnifierAnimator.NormalShrinkDurationMs);
+        Assert(hidden.Phase == CursorMagnifierPhase.Hidden && hidden.JustHidden, "缩回完成后必须立即返回 Hidden 且标记 JustHidden");
+        AssertNear(hidden.Scale, 1.0, "隐藏态缩放必须复位至 1.0");
+        AssertNear(hidden.Opacity, 0.0, "隐藏态透明度必须为 0.0");
+
+        // 6. 缩回完成启动 180ms 冷却期，冷却期内猛烈尾震不得二次弹起
+        long finishAt = shrinkStart + CursorMagnifierAnimator.NormalShrinkDurationMs;
+        detector.NotifyShrinkCompleted(finishAt);
+        Assert(detector.IsInCooldown(finishAt + 100), "完成后 100ms 应仍在冷却期");
+        bool reTriggeredInCooldown = FeedStrokes(detector, finishAt + 10, 20,
+            [(150, 0), (-150, 0), (150, 0), (-150, 0), (150, 0)]);
+        Assert(!reTriggeredInCooldown, "冷却期内惯性尾震绝不能二次弹起");
+    }
+
+    private static void C06_ClickTriggersFastShrinkWithoutJumpOrStuck()
+    {
+        // 场景 A：Expanding 中途点击（t=60ms）立即从当前缩放比例平滑快收（110ms），绝不跳变或卡死
+        var animExpand = new CursorMagnifierAnimator { TargetScale = 5.0 };
+        animExpand.TriggerShake(1000);
+        var beforeClick = animExpand.Update(1060);
+        Assert(beforeClick.Phase == CursorMagnifierPhase.Expanding, "点击前应处于 Expanding");
+
+        animExpand.TriggerClickShrink(1060);
+        var rightAfterClick = animExpand.Update(1060);
+        Assert(rightAfterClick.Phase == CursorMagnifierPhase.Shrinking, "点击后应立即转入 Shrinking");
+        AssertNear(rightAfterClick.Scale, beforeClick.Scale, "点击瞬间缩放必须连续无跳变", eps: 0.05);
+
+        var midClick = animExpand.Update(1060 + 55);
+        Assert(midClick.Phase == CursorMagnifierPhase.Shrinking && midClick.Scale < beforeClick.Scale && midClick.Scale > 1.0,
+            "快收中段应平滑下降");
+
+        var doneExpand = animExpand.Update(1060 + CursorMagnifierAnimator.ClickShrinkDurationMs);
+        Assert(doneExpand.Phase == CursorMagnifierPhase.Hidden && doneExpand.JustHidden,
+            "Expanding 点击快收 110ms 后应彻底隐藏不卡死");
+
+        // 场景 B：Holding 稳定期点击立即 110ms 快收（远快于常规 220ms）
+        var animHold = new CursorMagnifierAnimator { TargetScale = 4.0 };
+        animHold.TriggerShake(2000);
+        var holding = animHold.Update(2200);
+        Assert(holding.Phase == CursorMagnifierPhase.Holding, "应处于 Holding 态");
+
+        animHold.TriggerClickShrink(2200);
+        var stillShrinking = animHold.Update(2250);
+        Assert(stillShrinking.Phase == CursorMagnifierPhase.Shrinking, "50ms 时应仍在快速缩回");
+        var doneHold = animHold.Update(2200 + CursorMagnifierAnimator.ClickShrinkDurationMs);
+        Assert(doneHold.Phase == CursorMagnifierPhase.Hidden && doneHold.JustHidden,
+            "Holding 点击快收 110ms 后应立即回到 Hidden");
+    }
+
+    private static void C07_MixedDpiHotspotAlignmentMath()
+    {
+        // 100% DPI (96): Anchor 130 DIP -> 130 px
+        var (x100, y100) = CursorMagnifierGeometry.ComputeWindowTopLeftPhysical(500, 400, 1.0, 1.0);
+        Assert(x100 == 370 && y100 == 270, $"100% DPI 计算错误: ({x100},{y100})");
+
+        // 125% DPI (120): Anchor 130 * 1.25 = 162.5 -> Round(162.5)=162 (banker's rounding)
+        var (x125, y125) = CursorMagnifierGeometry.ComputeWindowTopLeftPhysical(1000, 600, 1.25, 1.25);
+        int expectedOffset125 = (int)Math.Round(CursorMagnifierGeometry.AnchorDipX * 1.25);
+        Assert(x125 == 1000 - expectedOffset125 && y125 == 600 - expectedOffset125,
+            $"125% DPI 计算错误: ({x125},{y125})");
+
+        // 150% DPI (144): Anchor 130 * 1.5 = 195 px
+        var (x150, y150) = CursorMagnifierGeometry.ComputeWindowTopLeftPhysical(1200, 800, 1.5, 1.5);
+        Assert(x150 == 1005 && y150 == 605, $"150% DPI 计算错误: ({x150},{y150})");
+
+        // 负坐标副屏（左侧扩展屏 100% DPI）
+        var (xNeg, yNeg) = CursorMagnifierGeometry.ComputeWindowTopLeftPhysical(-500, 200, 1.0, 1.0);
+        Assert(xNeg == -630 && yNeg == 70, $"负坐标副屏计算错误: ({xNeg},{yNeg})");
+
+        // 异常 DPI 保护（0 或 NaN 回退至 1.0）
+        var (xFallback, yFallback) = CursorMagnifierGeometry.ComputeWindowTopLeftPhysical(300, 300, 0.0, double.NaN);
+        Assert(xFallback == 170 && yFallback == 170, $"异常 DPI 兜底计算错误: ({xFallback},{yFallback})");
+    }
+
+    private static void C08_AbsoluteCoordinateFramesFilteredSafely()
+    {
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.High);
+
+        // 模拟远程桌面/数位板连续送入超大绝对坐标帧（MOUSE_MOVE_ABSOLUTE = 0x0001）
+        long t = 1000;
+        int[] absCoords = [1000, 64000, 1200, 62000, 800, 65000];
+        foreach (int coord in absCoords)
+        {
+            bool accepted = RawMouseInputWatcher.TryParseRawMouseSample(
+                RawMouseInputWatcher.RimTypeMouse,
+                RawMouseInputWatcher.MouseMoveAbsolute,
+                buttonFlags: 0,
+                lastX: coord,
+                lastY: coord,
+                out int dx,
+                out int dy,
+                out bool buttonDown);
+
+            Assert(!accepted, "MOUSE_MOVE_ABSOLUTE 帧必须被过滤丢弃");
+            Assert(!buttonDown && dx == 0 && dy == 0, "被过滤帧输出必须归零");
+            t += 30;
+        }
+
+        // 同时验证 MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP (0x0003) 组合标记同样被过滤
+        Assert(!RawMouseInputWatcher.TryParseRawMouseSample(
+                RawMouseInputWatcher.RimTypeMouse,
+                0x0003,
+                buttonFlags: RawMouseInputWatcher.RiMouseLeftButtonDown,
+                lastX: 32768,
+                lastY: 32768,
+                out _,
+                out _,
+                out _),
+            "含 MOUSE_MOVE_ABSOLUTE 组合标记的帧必须被过滤");
+
+        // 验证非鼠标设备类型（RIM_TYPEKEYBOARD = 1）被过滤
+        Assert(!RawMouseInputWatcher.TryParseRawMouseSample(
+                headerType: 1,
+                usFlags: 0,
+                buttonFlags: 0,
+                lastX: 100,
+                lastY: 100,
+                out _,
+                out _,
+                out _),
+            "非鼠标 Raw Input 设备帧必须被过滤");
+
+        // 验证正常相对位移帧与按键标志被准确放行
+        Assert(RawMouseInputWatcher.TryParseRawMouseSample(
+                RawMouseInputWatcher.RimTypeMouse,
+                usFlags: 0,
+                buttonFlags: RawMouseInputWatcher.RiMouseLeftButtonDown,
+                lastX: 45,
+                lastY: -12,
+                out int validDx,
+                out int validDy,
+                out bool validDown),
+            "正常相对位移鼠标帧应被放行");
+        Assert(validDx == 45 && validDy == -12 && validDown, "相对位移与左键按下标志解析必须精确");
+
+        // 确认过滤后检测器未产生任何误触发
+        Assert(detector.RecordMove(t, 0, 0, false) == CursorShakeEvent.None, "绝对坐标过滤后绝不应误触发");
+    }
+
+    private static void C09_MaximizedStandardWindowNotFullscreenAndTrueFullscreenBlocked()
+    {
+        const long WsMaximize = 0x01000000L;
+        const long WsCaption = 0x00C00000L;
+        const long WsThickFrame = 0x00040000L;
+        const long WsPopup = 0x80000000L;
+
+        // 1. 副屏无任务栏上最大化 Chrome / VS Code（带 8px 隐形缩放边框）-> 绝不能误判为全屏
+        Assert(!DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsMaximize | WsCaption | WsThickFrame,
+                winLeft: 1912, winTop: -8, winRight: 3848, winBottom: 1088,
+                monLeft: 1920, monTop: 0, monRight: 3840, monBottom: 1080),
+            "副屏无任务栏上的最大化普通窗口不应被误判为全屏应用");
+
+        // 2. 自动隐藏任务栏主屏上的最大化普通窗口 -> 绝不能误判为全屏
+        Assert(!DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsMaximize | WsCaption,
+                winLeft: -8, winTop: -8, winRight: 1928, winBottom: 1088,
+                monLeft: 0, monTop: 0, monRight: 1920, monBottom: 1080),
+            "自动隐藏任务栏屏幕上的最大化普通窗口不应被误判为全屏应用");
+
+        // 3. 无标题栏但带可调边框的最大化窗口（如自定义标题栏客户端）-> 绝不能误判为全屏
+        Assert(!DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsMaximize | WsThickFrame,
+                winLeft: -8, winTop: -8, winRight: 1928, winBottom: 1088,
+                monLeft: 0, monTop: 0, monRight: 1920, monBottom: 1080),
+            "带 WS_THICKFRAME 的最大化普通客户端不应被误判为全屏应用");
+
+        // 4. 无边框全屏游戏（WS_POPUP 铺满显示器）-> 必须准确拦截
+        Assert(DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsPopup,
+                winLeft: 0, winTop: 0, winRight: 2560, winBottom: 1440,
+                monLeft: 0, monTop: 0, monRight: 2560, monBottom: 1440),
+            "无边框全屏游戏必须被准确识别为全屏应用");
+
+        // 5. 浏览器 F11 / 全屏视频（无标题栏无缩放边框铺满副屏）-> 必须准确拦截
+        Assert(DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                0L,
+                winLeft: 1920, winTop: 0, winRight: 3840, winBottom: 1080,
+                monLeft: 1920, monTop: 0, monRight: 3840, monBottom: 1080),
+            "浏览器 F11 / 全屏视频必须被准确识别为全屏应用");
+
+        // 6. 无标题栏无边框且带 WS_MAXIMIZE 的真全屏播放器 -> 必须准确拦截
+        Assert(DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsMaximize,
+                winLeft: 0, winTop: 0, winRight: 1920, winBottom: 1080,
+                monLeft: 0, monTop: 0, monRight: 1920, monBottom: 1080),
+            "无标题栏无边框的全屏播放器应被识别为全屏应用");
+
+        // 7. 未铺满屏幕的无边框浮窗 -> 不应误判为全屏
+        Assert(!DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsPopup,
+                winLeft: 100, winTop: 100, winRight: 1200, winBottom: 800,
+                monLeft: 0, monTop: 0, monRight: 1920, monBottom: 1080),
+            "未铺满屏幕的普通无边框窗口不应被误判为全屏应用");
+    }
+
+    private static void C10_NoStaleReTriggerDuringShrinkOrAfterClickShrink()
+    {
+        // 场景 A：已消费过的历史折返在 isCurrentlyActive 变为 false 后，微移 1px 绝不能二次触发
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        long t = 1000;
+        CursorShakeEvent last = CursorShakeEvent.None;
+        foreach (int dx in new[] { 100, -100, 100, -100, 100 })
+        {
+            last = detector.RecordMove(t, dx, 0, isCurrentlyActive: false);
+            t += 30; // 仅耗时 120ms，窗口 420ms 远未过期
+        }
+        Assert(last == CursorShakeEvent.Triggered, "初始标准晃动应触发");
+
+        // 模拟刚进入 Shrinking（isCurrentlyActive 变为 false）后微移 1px / 2px / 5px
+        Assert(detector.RecordMove(t + 10, 1, 0, isCurrentlyActive: false) == CursorShakeEvent.None,
+            "已消费折返在转入缩回后微移 1px 绝不能二次触发");
+        Assert(detector.RecordMove(t + 20, -2, 1, isCurrentlyActive: false) == CursorShakeEvent.None,
+            "已消费折返在转入缩回后微移 -2px 绝不能二次触发");
+        Assert(detector.RecordMove(t + 30, 5, 0, isCurrentlyActive: false) == CursorShakeEvent.None,
+            "已消费折返在转入缩回后同向移动 5px 绝不能二次触发");
+
+        // 场景 B：进入缩回期调用 DiscardSamples 后，用户单次反向大位移去瞄准按钮也不得反弹
+        detector.DiscardSamples();
+        Assert(detector.RecordMove(t + 40, -120, 0, isCurrentlyActive: false) == CursorShakeEvent.None,
+            "进入缩回期清样后，单次反向瞄准移动绝不能触发反弹");
+
+        // 场景 C：点击快收调用 NotifyShrinkCompleted 后，松手 20ms 内微移与晃动均被拦截
+        var clickDetector = new CursorShakeDetector(CursorShakeSensitivity.High);
+        Assert(FeedStrokes(clickDetector, 2000, 30, [(90, 0), (-90, 0), (90, 0), (-90, 0)]),
+            "高灵敏初始晃动应触发");
+        clickDetector.NotifyShrinkCompleted(2120);
+        Assert(clickDetector.RecordMove(2140, 1, 0, isCurrentlyActive: false) == CursorShakeEvent.None,
+            "点击快收后松手微移 1px 绝不能反弹");
+        Assert(!FeedStrokes(clickDetector, 2150, 20, [(120, 0), (-120, 0), (120, 0), (-120, 0)]),
+            "点击快收冷却期内绝不能二次弹起");
+    }
+
+    private static void C11_ReBounceDuringShrinkPreservesSmoothOpacityAndScale()
+    {
+        // 场景 A：Shrinking 中段（Opacity == 1.0）反向弹起，透明度必须保持 1.0 绝不归零闪灭 1 帧
+        var anim = new CursorMagnifierAnimator { TargetScale = 4.0 };
+        anim.TriggerShake(1000);
+        var holding = anim.Update(1200);
+        Assert(holding.Phase == CursorMagnifierPhase.Holding, "t=1200 应处于 Holding");
+
+        // HoldUntilMs = 1300，t=1360 处于 Shrinking 前半段（t=60/220 < 0.65，Opacity 应为 1.0）
+        var shrinkingMid = anim.Update(1360);
+        Assert(shrinkingMid.Phase == CursorMagnifierPhase.Shrinking, "t=1360 应处于 Shrinking");
+        AssertNear(shrinkingMid.Opacity, 1.0, "Shrinking 前半段透明度应为 1.0");
+
+        anim.TriggerShake(1360);
+        var bounce0 = anim.Update(1360);
+        Assert(bounce0.Phase == CursorMagnifierPhase.Expanding, "反向弹起后应进入 Expanding");
+        AssertNear(bounce0.Opacity, 1.0, "缩回中段反向弹起首帧透明度必须保持 1.0，绝不能归零闪烁");
+        AssertNear(bounce0.Scale, shrinkingMid.Scale, "反向弹起首帧缩放必须连续无跳变", eps: 0.05);
+
+        // 场景 B：Shrinking 尾段淡出期（t=1490，处于尾段 35% 淡出中）反向弹起，透明度从当前半透明平滑回升
+        var animTail = new CursorMagnifierAnimator { TargetScale = 4.0 };
+        animTail.TriggerShake(2000);
+        _ = animTail.Update(2200); // Holding, HoldUntilMs = 2300
+        // 2300 + 185 = 2485 -> t = 185/220 = 0.8409 -> Opacity 约 0.45
+        var shrinkingTail = animTail.Update(2485);
+        Assert(shrinkingTail.Phase == CursorMagnifierPhase.Shrinking && shrinkingTail.Opacity > 0.2 && shrinkingTail.Opacity < 0.8,
+            $"Shrinking 尾段应处于半透明状态，实际 Opacity={shrinkingTail.Opacity:F3}");
+
+        animTail.TriggerShake(2485);
+        var tailBounce0 = animTail.Update(2485);
+        Assert(tailBounce0.Phase == CursorMagnifierPhase.Expanding, "尾段反向弹起应进入 Expanding");
+        AssertNear(tailBounce0.Opacity, shrinkingTail.Opacity, "尾段反向弹起首帧透明度必须精确承接当前值而非归零", eps: 0.02);
+
+        var tailBounceDone = animTail.Update(2485 + CursorMagnifierAnimator.ExpandDurationMs);
+        AssertNear(tailBounceDone.Opacity, 1.0, "反向弹起完成后透明度必须平滑回升至 1.0");
+    }
+
+    private static void C12_DiscardSamplesPreventsDragReleaseFalseTriggerAndKeepsCooldown()
+    {
+        // 1. 模拟画图/拖拽期间清样后，松手微移或单段移动绝不误触发
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.High);
+        long t = 1000;
+        foreach (int dx in new[] { 90, -90, 90 })
+        {
+            Assert(detector.RecordMove(t, dx, 0, isCurrentlyActive: false) == CursorShakeEvent.None, "未达阈值前不应触发");
+            t += 30;
+        }
+        // 拖拽拦截清空脏样本
+        detector.DiscardSamples();
+        // 若未清样，下一段 (-90, 0) 会凑满 3 次折返立刻误触发；清样后必须为 None
+        Assert(detector.RecordMove(t, -90, 0, isCurrentlyActive: false) == CursorShakeEvent.None,
+            "DiscardSamples 清空拖拽脏样本后，松手单次移动绝不能误触发");
+        Assert(detector.RecordMove(t + 15, 2, -1, isCurrentlyActive: false) == CursorShakeEvent.None,
+            "松手微移绝不能误触发");
+
+        // 2. 验证 DiscardSamples 不会破坏已激活的冷却期
+        detector.NotifyShrinkCompleted(2000);
+        Assert(detector.IsInCooldown(2050), "前置条件：应处于冷却期");
+        detector.DiscardSamples();
+        Assert(detector.IsInCooldown(2100), "DiscardSamples 绝不能清除已生效的冷却期");
+        Assert(!FeedStrokes(detector, 2060, 20, [(100, 0), (-100, 0), (100, 0), (-100, 0)]),
+            "DiscardSamples 后冷却期内依然必须拦截误触发");
+    }
+
+    private static void T_MinorAxisWobbleNeverHijacksPassingPrimaryAxis()
+    {
+        // 复现旧高灵敏度“该出不出”根因：
+        // X 轴 4 段 × 95px（3 次折返、振荡 380 >= 300）已完全达标；
+        // 但 Y 轴带有 5 段 × 38px 的弧度微抖（4 次折返 > X 的 3 次，但总距离/振荡距离远不足 300）。
+        // 新算法 4 轴独立判定，绝不能让不合格的 Y 轴顶掉已达标的 X 轴！
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.High);
+        long t = 1000;
+        bool triggered = false;
+        (int Dx, int Dy)[] strokes =
+        [
+            (95, 38),
+            (0, -38),
+            (-95, 38),
+            (95, -38),
+            (-95, 38)
+        ];
+        foreach (var (dx, dy) in strokes)
+        {
+            if (detector.RecordMove(t, dx, dy, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                triggered = true;
+            }
+            t += 45;
+        }
+        Assert(triggered, "高灵敏度下 X 轴已达标时，Y 轴更多次的小幅弧度抖动绝不能顶掉 X 轴导致漏触发");
+    }
+
+    private static void T_HighSensitivityRejectsGlidePlusJitterAndPausedWork()
+    {
+        // 场景 A：正常平移 240px 后在按钮附近微抖 3 下（-38, +38, -38）-> 往返振荡距离仅 152 < 300，绝不误触发
+        var d1 = new CursorShakeDetector(CursorShakeSensitivity.High);
+        Assert(!FeedStrokes(d1, 1000, 50, [(240, 0), (-38, 0), (38, 0), (-38, 0)]),
+            "高灵敏度下正常平移 240px + 3 次小幅微抖绝不能凑单误触发");
+
+        // 场景 B：瞄准超调修正（+180, -42, +160, -40）-> 往返振荡距离仅 164 < 300，绝不误触发
+        var d2 = new CursorShakeDetector(CursorShakeSensitivity.High);
+        Assert(!FeedStrokes(d2, 1000, 55, [(180, 0), (-42, 0), (160, 0), (-40, 0)]),
+            "高灵敏度下日常超调修正移动绝不能误触发");
+
+        // 场景 C：带停顿的办公移动（每段之间停顿 150ms > MaxGapMs=135ms）-> 自动断链绝不误触发
+        var d3 = new CursorShakeDetector(CursorShakeSensitivity.High);
+        Assert(!FeedStrokes(d3, 1000, 150, [(100, 0), (-100, 0), (100, 0), (-100, 0)]),
+            "高灵敏度下停顿超过 135ms 的分段办公操作必须断链，绝不能拼接误触发");
+
+        // 场景 D：慢速来回扫视（340ms 内缓慢来回，速度 < 950/s）-> 速度门控拦截
+        var d4 = new CursorShakeDetector(CursorShakeSensitivity.High);
+        Assert(!FeedStrokes(d4, 1000, 115, [(80, 0), (-80, 0), (80, 0), (-80, 0)]),
+            "高灵敏度下慢速来回移动应被速度门控拦截");
+    }
+
+    private static void T_LowSensitivityTriggersAtNaturalHumanPace()
+    {
+        // 模拟自然人手大幅快晃：每段 80ms（6 段共 400ms <= 500ms），每段 120px
+        // 旧低灵敏度因为窗口仅 380ms 会在第 6 段淘汰第 1 段导致无法触发；新算法必须稳定触发！
+        var lowDetector = new CursorShakeDetector(CursorShakeSensitivity.Low);
+        bool triggered = FeedStrokes(lowDetector, 1000, 80,
+        [
+            (120, 0), (-120, 0), (120, 0), (-120, 0), (120, 0), (-120, 0)
+        ]);
+        Assert(triggered, "低灵敏度在自然人手节奏（80ms/段、6 段大幅晃动）下必须稳定触发");
+
+        // 对比：5 段普通晃动在低灵敏度下仍应被严格拦截
+        var lowReject = new CursorShakeDetector(CursorShakeSensitivity.Low);
+        bool falseHit = FeedStrokes(lowReject, 1000, 70,
+        [
+            (100, 0), (-100, 0), (100, 0), (-100, 0), (100, 0)
+        ]);
+        Assert(!falseHit, "低灵敏度应拦截普通 5 段晃动以保持强防误触区分度");
+    }
+
+    private static void T_CircularAndDiagonalShakesTriggerSmoothly()
+    {
+        // 1. MacBook 风格画圈晃动（半径 65px，2 圈共 16 个采样点，每点间隔 20ms，总耗时 300ms）
+        var circleDetector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool circleTriggered = false;
+        long t = 1000;
+        double prevX = 65.0;
+        double prevY = 0.0;
+        for (int step = 1; step <= 16; step++)
+        {
+            double angle = step * (Math.PI / 4.0); // 每圈 8 点，共 2 圈
+            double x = 65.0 * Math.Cos(angle);
+            double y = 65.0 * Math.Sin(angle);
+            int dx = (int)Math.Round(x - prevX);
+            int dy = (int)Math.Round(y - prevY);
+            prevX = x;
+            prevY = y;
+            if (circleDetector.RecordMove(t, dx, dy, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                circleTriggered = true;
+            }
+            t += 20;
+        }
+        Assert(circleTriggered, "标准档快速画 2 圈晃动应顺畅触发定位");
+
+        // 2. 高灵敏 45° 斜向轻晃（单轴每段仅 65px，45° 合成段长 92px，4 段共 368px）
+        var diagHigh = new CursorShakeDetector(CursorShakeSensitivity.High);
+        bool diagTriggered = FeedStrokes(diagHigh, 1000, 55,
+        [
+            (65, 65), (-65, -65), (65, 65), (-65, -65)
+        ]);
+        Assert(diagTriggered, "高灵敏 45° 斜向轻晃应通过 4 轴检测精准触发");
+    }
+
+    private static void T_HighPollingRateCoalescingCapsBucketsAndDetects()
+    {
+        // 模拟 4000Hz 高回报率鼠标：在 240ms 内连续送入 960 条微包（每毫秒 4 条），完成 5 段 × 100px 标准晃动
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool triggered = false;
+        long baseMs = 5000;
+
+        for (int seg = 0; seg < 5; seg++)
+        {
+            int dir = (seg % 2 == 0) ? 1 : -1;
+            // 每段 48ms、共 48 毫秒 × 2 包 = 96 包，总位移 96 * 1 + 4 = 100px
+            for (int ms = 0; ms < 48; ms++)
+            {
+                long ts = baseMs + seg * 48 + ms;
+                for (int sub = 0; sub < 2; sub++)
+                {
+                    int delta = (ms < 4 && sub == 0) ? 2 : 1;
+                    if (detector.RecordMove(ts, dir * delta, 0, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+                    {
+                        triggered = true;
+                    }
+                }
+            }
+        }
+
+        Assert(triggered, "高频微包采样下的标准晃动应精准触发");
+        Assert(detector.SampleBucketCount <= 120,
+            $"4ms 合桶后滑动窗口桶数量应受控在 <= 120，实际={detector.SampleBucketCount}");
+    }
+}
+#endif

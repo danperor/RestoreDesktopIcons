@@ -9,6 +9,7 @@ using RestoreDesktopIcons.Models;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Graphics.Gdi;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace RestoreDesktopIcons.Services;
 
@@ -499,7 +500,8 @@ public static class DesktopLayoutProfileManager
     }
 
     /// <summary>
-    /// 检测当前前台窗口是否为全屏应用（排除 Progman / WorkerW / Shell_TrayWnd / Shell_SecondaryTrayWnd 桌面与任务栏）。
+    /// 检测当前前台窗口是否为全屏应用（排除 Progman / WorkerW / Shell_TrayWnd / Shell_SecondaryTrayWnd 桌面与任务栏，
+    /// 并排除在无任务栏副屏或自动隐藏任务栏屏幕上处于最大化状态的普通窗口）。
     /// </summary>
     public static unsafe bool IsForegroundFullscreenApp()
     {
@@ -524,15 +526,57 @@ public static class DesktopLayoutProfileManager
             MONITORINFO mi = new() { cbSize = (uint)sizeof(MONITORINFO) };
             if (!PInvoke.GetMonitorInfo(hMon, &mi)) return false;
 
-            return winRect.left <= mi.rcMonitor.left &&
-                   winRect.top <= mi.rcMonitor.top &&
-                   winRect.right >= mi.rcMonitor.right &&
-                   winRect.bottom >= mi.rcMonitor.bottom;
+            long style = PInvoke.GetWindowLongPtr(fg, WINDOW_LONG_PTR_INDEX.GWL_STYLE);
+            return IsFullscreenWindowMetrics(
+                style,
+                winRect.left,
+                winRect.top,
+                winRect.right,
+                winRect.bottom,
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right,
+                mi.rcMonitor.bottom);
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// 纯窗口样式与矩形全屏判定（零 Win32 依赖，供全屏避让与单元测试共用）：
+    /// 带标题栏（WS_CAPTION）或可调边框（WS_THICKFRAME）的最大化窗口属于普通办公窗口而非全屏游戏/全屏视频。
+    /// </summary>
+    internal static bool IsFullscreenWindowMetrics(
+        long windowStyle,
+        int winLeft,
+        int winTop,
+        int winRight,
+        int winBottom,
+        int monLeft,
+        int monTop,
+        int monRight,
+        int monBottom)
+    {
+        const long WsMaximize = 0x01000000L;
+        const long WsCaption = 0x00C00000L;    // WS_BORDER | WS_DLGFRAME（必须按位全匹配，避免误伤仅带 WS_BORDER 的全屏程序）
+        const long WsThickFrame = 0x00040000L; // WS_SIZEBOX
+
+        if (monRight <= monLeft || monBottom <= monTop)
+            return false;
+
+        bool isMaximizedStandardWindow =
+            (windowStyle & WsMaximize) != 0 &&
+            ((windowStyle & WsCaption) == WsCaption || (windowStyle & WsThickFrame) != 0);
+
+        if (isMaximizedStandardWindow)
+            return false;
+
+        return winLeft <= monLeft &&
+               winTop <= monTop &&
+               winRight >= monRight &&
+               winBottom >= monBottom;
     }
 
     private static bool AreLayoutsEquivalent(

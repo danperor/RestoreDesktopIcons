@@ -1,0 +1,123 @@
+<Window x:Class="RestoreDesktopIcons.Views.CursorMagnifierWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="CursorMagnifierOverlay"
+        Width="260" Height="260"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Topmost="True"
+        Focusable="False"
+        IsHitTestVisible="False"
+        SnapsToDevicePixels="False"
+        UseLayoutRounding="False">
+
+    <!-- 固定 260×260 DIP 画布：锚点 (130, 130) 始终精准钉在真实鼠标物理尖端，绝不每帧改变窗口尺寸 -->
+    <Canvas x:Name="RootCanvas"
+            Width="260" Height="260"
+            Background="Transparent"
+            ClipToBounds="False"
+            IsHitTestVisible="False">
+
+        <Canvas x:Name="CursorAnchor"
+                Canvas.Left="130"
+                Canvas.Top="130"
+                RenderTransformOrigin="0,0"
+                IsHitTestVisible="False">
+            <Canvas.RenderTransform>
+                <ScaleTransform x:Name="CursorScaleTransform" ScaleX="1" ScaleY="1"/>
+            </Canvas.RenderTransform>
+
+            <!-- 1. 标准箭头（Windows 11 现代圆润风格，尖端严格对齐 (0,0)） -->
+            <Canvas x:Name="ArrowCursorLayer" Visibility="Visible">
+                <Path x:Name="ArrowPath"
+                      Data="M 0.4,0.6 L 0.4,17.2 C 0.4,18.1 1.5,18.58 2.22,18.0 L 6.05,14.85 C 6.4,14.56 6.84,14.4 7.3,14.4 L 12.2,14.4 C 13.18,14.4 13.66,13.22 12.98,12.5 L 1.85,0.45 C 1.2,-0.25 0.4,0.1 0.4,0.6 Z"
+                      Fill="#FFFFFF"
+                      Stroke="#0F172A"
+                      StrokeThickness="1.25"
+                      StrokeLineJoin="Round"
+                      StrokeStartLineCap="Round"
+                      StrokeEndLineCap="Round">
+                    <Path.Effect>
+                        <DropShadowEffect Color="#0F172A" BlurRadius="5" ShadowDepth="1.5" Direction="270" Opacity="0.34"/>
+                    </Path.Effect>
+                </Path>
+
+                <!-- 后台忙碌箭头（IDC_APPSTARTING）角标 -->
+                <Canvas x:Name="AppStartingBadge" Visibility="Collapsed" Canvas.Left="10.5" Canvas.Top="13.5">
+                    <Ellipse Width="9.5" Height="9.5" Fill="#FFFFFF" Stroke="#CBD5E1" StrokeThickness="0.8">
+                        <Ellipse.Effect>
+                            <DropShadowEffect Color="#0F172A" BlurRadius="3" ShadowDepth="1" Direction="270" Opacity="0.25"/>
+                        </Ellipse.Effect>
+                    </Ellipse>
+                    <Ellipse Width="6.5" Height="6.5" Canvas.Left="1.5" Canvas.Top="1.5" Stroke="#DBEAFE" StrokeThickness="1.5"/>
+                    <Path Data="M 4.75,1.5 A 3.25,3.25 0 0 1 8.0,4.75"
+                          Stroke="#2563EB"
+                          StrokeThickness="1.5"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"/>
+                </Canvas>
+            </Canvas>
+
+            <!-- 2. 手型链接光标（IDC_HAND，食指尖端严格对齐 (0,0)） -->
+            <Canvas x:Name="HandCursorLayer" Visibility="Collapsed">
+                <Path Data="M -1.55,1.5 C -1.55,0.2 -0.85,0 0,0 C 0.85,0 1.55,0.2 1.55,1.5 L 1.55,8.0 C 1.9,7.4 4.45,7.35 4.55,8.55 C 5.05,8.1 7.15,8.15 7.25,9.3 C 7.75,8.95 9.6,9.2 9.6,10.5 L 9.6,14.8 C 9.6,17.7 7.85,19.8 4.8,19.8 L 1.35,19.8 C -0.45,19.8 -1.65,18.75 -2.85,17.1 L -5.95,12.7 C -6.55,11.85 -6.1,10.65 -5.05,10.4 C -4.25,10.22 -3.45,10.65 -2.85,11.4 L -1.55,13.0 Z"
+                      Fill="#FFFFFF"
+                      Stroke="#0F172A"
+                      StrokeThickness="1.2"
+                      StrokeLineJoin="Round"
+                      StrokeStartLineCap="Round"
+                      StrokeEndLineCap="Round">
+                    <Path.Effect>
+                        <DropShadowEffect Color="#0F172A" BlurRadius="5" ShadowDepth="1.5" Direction="270" Opacity="0.34"/>
+                    </Path.Effect>
+                </Path>
+                <Path Data="M 1.75,8.5 L 1.75,12.6 M 4.55,9.1 L 4.55,12.9 M 7.2,9.8 L 7.2,13.1"
+                      Stroke="#0F172A"
+                      StrokeThickness="0.9"
+                      StrokeStartLineCap="Round"
+                      StrokeEndLineCap="Round"/>
+            </Canvas>
+
+            <!-- 3. 文本输入竖线光标（IDC_IBEAM，中心对齐 (0,0)，外围附加半透明柔光定位环） -->
+            <Canvas x:Name="IBeamCursorLayer" Visibility="Collapsed">
+                <Ellipse Width="22" Height="22"
+                         Canvas.Left="-11" Canvas.Top="-11"
+                         Fill="#1F3B82F6"
+                         Stroke="#753B82F6"
+                         StrokeThickness="1.05"/>
+                <!-- 外层白描边保障深色编辑器背景极度清晰 -->
+                <Path Data="M -4.2,-8.8 C -2.2,-8.8 -0.6,-8.1 0,-7.0 C 0.6,-8.1 2.2,-8.8 4.2,-8.8 M 0,-7.0 L 0,7.0 M -4.2,8.8 C -2.2,8.8 -0.6,8.1 0,7.0 C 0.6,8.1 2.2,8.8 4.2,8.8"
+                      Stroke="#FFFFFF"
+                      StrokeThickness="3.1"
+                      StrokeStartLineCap="Round"
+                      StrokeEndLineCap="Round"
+                      StrokeLineJoin="Round">
+                    <Path.Effect>
+                        <DropShadowEffect Color="#0F172A" BlurRadius="4" ShadowDepth="0.8" Direction="270" Opacity="0.30"/>
+                    </Path.Effect>
+                </Path>
+                <Path Data="M -4.2,-8.8 C -2.2,-8.8 -0.6,-8.1 0,-7.0 C 0.6,-8.1 2.2,-8.8 4.2,-8.8 M 0,-7.0 L 0,7.0 M -4.2,8.8 C -2.2,8.8 -0.6,8.1 0,7.0 C 0.6,8.1 2.2,8.8 4.2,8.8"
+                      Stroke="#0F172A"
+                      StrokeThickness="1.4"
+                      StrokeStartLineCap="Round"
+                      StrokeEndLineCap="Round"
+                      StrokeLineJoin="Round"/>
+            </Canvas>
+
+            <!-- 4. 异形 / 自定义光标降级位图渲染层 -->
+            <Image x:Name="CustomCursorImage"
+                   Visibility="Collapsed"
+                   Stretch="Fill"
+                   RenderOptions.BitmapScalingMode="HighQuality"
+                   IsHitTestVisible="False">
+                <Image.Effect>
+                    <DropShadowEffect Color="#0F172A" BlurRadius="4" ShadowDepth="1" Direction="270" Opacity="0.28"/>
+                </Image.Effect>
+            </Image>
+        </Canvas>
+    </Canvas>
+</Window>

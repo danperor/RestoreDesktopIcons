@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Windows;
-using System.Windows.Input;
 using RestoreDesktopIcons.Services;
 using RestoreDesktopIcons.ViewModels;
 
@@ -9,12 +8,14 @@ namespace RestoreDesktopIcons.Views;
 public partial class MainWindow : Window
 {
     private bool _isExplicitExit;
+    private DesktopLayoutConfigWindow? _desktopLayoutWindow;
 
     public MainWindow()
     {
         AppLogger.Info("[Startup] MainWindow.InitializeComponent 开始");
         InitializeComponent();
         AppLogger.Info("[Startup] MainWindow.InitializeComponent 完成");
+        Loaded += OnMainWindowLoaded;
         Activated += (_, _) =>
         {
             if (DataContext is MainViewModel vm)
@@ -22,6 +23,22 @@ public partial class MainWindow : Window
                 vm.SyncExternalStates();
             }
         };
+    }
+
+    private void OnMainWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        var workArea = SystemParameters.WorkArea;
+        double maxHeight = workArea.Height - 24;
+        if (maxHeight > 0 && ActualHeight > maxHeight)
+        {
+            if (maxHeight < MinHeight)
+            {
+                MinHeight = maxHeight;
+            }
+            Height = maxHeight;
+            Top = workArea.Top + Math.Max(0, (workArea.Height - Height) / 2);
+            Left = workArea.Left + Math.Max(0, (workArea.Width - ActualWidth) / 2);
+        }
     }
 
     public bool IsExplicitExit => _isExplicitExit;
@@ -67,9 +84,44 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        if (_desktopLayoutWindow != null)
+        {
+            try { _desktopLayoutWindow.Close(); } catch { }
+            _desktopLayoutWindow = null;
+        }
+
         EmergencyRecoveryService.RestoreDesktopIconsIfHidden("主窗口销毁退出");
         EmergencyRecoveryService.MarkCleanExit();
         base.OnClosed(e);
+    }
+
+    private void BtnOpenDesktopLayout_Click(object sender, RoutedEventArgs e)
+    {
+        OpenDesktopLayoutWindow();
+    }
+
+    private void OpenDesktopLayoutWindow()
+    {
+        if (DataContext is not MainViewModel vm) return;
+
+        if (_desktopLayoutWindow == null)
+        {
+            _desktopLayoutWindow = new DesktopLayoutConfigWindow(vm);
+            _desktopLayoutWindow.Closed += (_, _) => _desktopLayoutWindow = null;
+            _desktopLayoutWindow.Show();
+            vm.RefreshStatus();
+        }
+        else
+        {
+            if (_desktopLayoutWindow.WindowState == WindowState.Minimized)
+                _desktopLayoutWindow.WindowState = WindowState.Normal;
+            _desktopLayoutWindow.Show();
+            _desktopLayoutWindow.Activate();
+            _desktopLayoutWindow.Topmost = true;
+            _desktopLayoutWindow.Topmost = false;
+            _desktopLayoutWindow.Focus();
+            vm.RefreshStatus();
+        }
     }
 
     private void BtnOpenSmartLock_Click(object sender, RoutedEventArgs e)
@@ -104,16 +156,5 @@ public partial class MainWindow : Window
     private void BtnQuickAddTodo_Click(object sender, RoutedEventArgs e)
     {
         TodoReminderService.OpenQuickAddWindow();
-    }
-
-    private void DataGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
-    {
-        if (DataContext is MainViewModel vm && vm.CanRestoreOrDelete)
-        {
-            if (vm.RestoreLayoutCommand.CanExecute(null))
-            {
-                vm.RestoreLayoutCommand.Execute(null);
-            }
-        }
     }
 }

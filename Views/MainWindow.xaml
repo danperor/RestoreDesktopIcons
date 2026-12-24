@@ -2,8 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:RestoreDesktopIcons.ViewModels"
-        xmlns:views="clr-namespace:RestoreDesktopIcons.Views"
-        Title="Windows 桌面图标守护程序 (DesktopIconTool)"
+        Title="桌面守护工具箱 (DesktopIconTool)"
         Icon="/app.png"
         Height="590" Width="1040"
         MinWidth="880" MinHeight="480"
@@ -18,83 +17,6 @@
 
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVisConverter"/>
-
-        <Style x:Key="ModernButtonBase" TargetType="{x:Type Button}">
-            <Setter Property="FontSize" Value="13"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Padding" Value="15,7"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="SnapsToDevicePixels" Value="True"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="{x:Type Button}">
-                        <Border x:Name="border"
-                                Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="6"
-                                Padding="{TemplateBinding Padding}"
-                                SnapsToDevicePixels="True">
-                            <Border.Effect>
-                                <DropShadowEffect ShadowDepth="0.5" BlurRadius="2" Opacity="0.08" Color="#000000"/>
-                            </Border.Effect>
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="border" Property="Opacity" Value="0.88"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="border" Property="Opacity" Value="0.76"/>
-                                <Setter TargetName="border" Property="RenderTransform">
-                                    <Setter.Value>
-                                        <TranslateTransform Y="0.5"/>
-                                    </Setter.Value>
-                                </Setter>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="border" Property="Opacity" Value="0.4"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="SaveButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernButtonBase}">
-            <Setter Property="Background">
-                <Setter.Value>
-                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                        <GradientStop Color="#22C55E" Offset="0"/>
-                        <GradientStop Color="#16A34A" Offset="1"/>
-                    </LinearGradientBrush>
-                </Setter.Value>
-            </Setter>
-            <Setter Property="Foreground" Value="#FFFFFF"/>
-        </Style>
-
-        <Style x:Key="RestoreButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernButtonBase}">
-            <Setter Property="Background">
-                <Setter.Value>
-                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                        <GradientStop Color="#3B82F6" Offset="0"/>
-                        <GradientStop Color="#2563EB" Offset="1"/>
-                    </LinearGradientBrush>
-                </Setter.Value>
-            </Setter>
-            <Setter Property="Foreground" Value="#FFFFFF"/>
-        </Style>
-
-        <Style x:Key="ToolButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource ModernButtonBase}">
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="BorderBrush" Value="#D1D5DB"/>
-            <Setter Property="Foreground" Value="#334155"/>
-            <Setter Property="FontSize" Value="12.5"/>
-            <Setter Property="Padding" Value="11,6"/>
-        </Style>
 
         <Style x:Key="SidebarFooterButtonStyle" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="#F8FAFC"/>
@@ -155,20 +77,32 @@
             </Setter>
         </Style>
 
-        <Style x:Key="StatusPillButtonStyle" TargetType="{x:Type Button}">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="0"/>
+        <Style x:Key="SidebarQuickPillButtonStyle" TargetType="{x:Type Button}">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#1D4ED8"/>
+            <Setter Property="Background" Value="#EFF6FF"/>
+            <Setter Property="BorderBrush" Value="#BFDBFE"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="7,2"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Padding" Value="6,2"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="{x:Type Button}">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+                        <Border x:Name="bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="10"
+                                Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#F1F5F9"/>
+                                <Setter TargetName="bd" Property="Background" Value="#DBEAFE"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -213,282 +147,72 @@
                 </Setter.Value>
             </Setter>
         </Style>
-
-        <Style TargetType="{x:Type DataGridColumnHeader}">
-            <Setter Property="Background" Value="#F8FAFC"/>
-            <Setter Property="Foreground" Value="#64748B"/>
-            <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
-            <Setter Property="FontWeight" Value="Bold"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Padding" Value="12,10"/>
-            <Setter Property="BorderBrush" Value="#E2E8F0"/>
-            <Setter Property="BorderThickness" Value="0,0,1,2"/>
-        </Style>
-
-        <Style TargetType="{x:Type DataGridRow}">
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
-            <Setter Property="FontSize" Value="12.5"/>
-            <Setter Property="MinHeight" Value="42"/>
-            <Setter Property="BorderBrush" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="3,0,0,0"/>
-            <Style.Triggers>
-                <Trigger Property="AlternationIndex" Value="1">
-                    <Setter Property="Background" Value="#FAFBFC"/>
-                </Trigger>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#F1F5F9"/>
-                </Trigger>
-                <Trigger Property="IsSelected" Value="True">
-                    <Setter Property="Background" Value="#DBEAFE"/>
-                    <Setter Property="BorderBrush" Value="#2563EB"/>
-                    <Setter Property="Foreground" Value="#1E3A5F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style TargetType="{x:Type DataGridCell}">
-            <Setter Property="Padding" Value="12,8"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="{x:Type DataGridCell}">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderThickness="0"
-                                Padding="{TemplateBinding Padding}">
-                            <ContentPresenter VerticalAlignment="Center"/>
-                        </Border>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-            <Style.Triggers>
-                <Trigger Property="IsSelected" Value="True">
-                    <Setter Property="Background" Value="Transparent"/>
-                    <Setter Property="Foreground" Value="#1E3A5F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
     </Window.Resources>
 
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="240"/>
+            <ColumnDefinition Width="272"/>
             <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
 
-        <!-- 左侧边栏：导航与后台守护中心 -->
+        <!-- 左侧边栏：工具箱模块导航 -->
         <Border Grid.Column="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="0,0,1,0">
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
+                <!-- Row 0：顶部品牌头 -->
                 <Border Grid.Row="0" Padding="16,14,16,12" BorderBrush="#F1F5F9" BorderThickness="0,0,0,1">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Image Source="/app.png" Width="28" Height="28" RenderOptions.BitmapScalingMode="HighQuality" Margin="0,0,10,0"/>
-                        <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="桌面守护工具箱" FontSize="14" FontWeight="Bold" Foreground="#0F172A"/>
-                            <TextBlock Text="DesktopIconTool" FontSize="11" Foreground="#94A3B8" Margin="0,1,0,0"/>
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Image Source="/app.png" Width="28" Height="28" RenderOptions.BitmapScalingMode="HighQuality" Margin="0,0,10,0"/>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="桌面守护工具箱" FontSize="14" FontWeight="Bold" Foreground="#0F172A"/>
+                    <TextBlock Text="DesktopIconTool" FontSize="11" Foreground="#94A3B8" Margin="0,1,0,0"/>
+                </StackPanel>
+            </StackPanel>
+        </Border>
 
-                <Border Grid.Row="1" Margin="12,12,12,6" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="8" Padding="11,9">
-                    <DockPanel LastChildFill="False">
-                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                            <TextBlock Text="🖥" FontSize="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <TextBlock Text="桌面布局快照" FontSize="13" FontWeight="Bold" Foreground="#1D4ED8" VerticalAlignment="Center"/>
-                        </StackPanel>
-                        <Border DockPanel.Dock="Right" Background="#DBEAFE" CornerRadius="9" Padding="7,1" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding Snapshots.Count, Mode=OneWay}" FontSize="11" FontWeight="Bold" Foreground="#1E40AF"/>
-                        </Border>
-                    </DockPanel>
-                </Border>
+        <!-- Row 1：统一的模块卡片列表 -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="14,10,14,10">
+            <StackPanel>
+                <TextBlock Text="守护与管理中心" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" Margin="4,4,0,8"/>
 
-                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="12,6,12,8">
+                <!-- 模块卡片 1：桌面图标管理 -->
+                <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
                     <StackPanel>
-                        <TextBlock Text="后台守护中心" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" Margin="4,4,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
 
-                        <!-- 模块卡片 1：智能离席自动锁屏 -->
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
-                            <StackPanel>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-
-                                    <Button Grid.Column="0"
-                                            Style="{StaticResource SidebarCardActionButtonStyle}"
-                                            Click="BtnOpenSmartLock_Click"
-                                            ToolTip="点击打开「智能离席自动锁屏」配置与摄像头实时测试子界面">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <TextBlock Text="🔒" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="智能离席锁屏" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
-
-                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Button Content="⏸ 暂停"
-                                                Style="{StaticResource SidebarCardActionButtonStyle}"
-                                                IsEnabled="{Binding IsSmartLockGuarding}"
-                                                Click="BtnPauseSmartLock_Click"
-                                                ToolTip="限时暂停离席锁屏，到期自动恢复"/>
-                                        <Button Content="↻ 恢复"
-                                                Style="{StaticResource SidebarCardActionButtonStyle}"
-                                                IsEnabled="{Binding IsSmartLockPaused}"
-                                                Click="BtnResumeSmartLock_Click"
-                                                Margin="8,0,0,0"
-                                                ToolTip="立即恢复离席锁屏守护"/>
-                                    </StackPanel>
-                                </Grid>
-
-                                <Button Style="{StaticResource SidebarCardActionButtonStyle}"
-                                        Click="BtnOpenSmartLock_Click"
-                                        Margin="0,6,0,0"
-                                        ToolTip="点击打开配置与测试页面">
-                                    <DockPanel LastChildFill="True">
-                                        <TextBlock DockPanel.Dock="Right" Text="配置 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                                        <TextBlock Text="{Binding SmartLockSummary}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Foreground" Value="#64748B"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsSmartLockGuarding}" Value="True">
-                                                            <Setter Property="Foreground" Value="#15803D"/>
-                                                            <Setter Property="FontWeight" Value="Medium"/>
-                                                        </DataTrigger>
-                                                        <DataTrigger Binding="{Binding IsSmartLockPaused}" Value="True">
-                                                            <Setter Property="Foreground" Value="#B45309"/>
-                                                            <Setter Property="FontWeight" Value="SemiBold"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-                                    </DockPanel>
-                                </Button>
-                            </StackPanel>
-                        </Border>
-
-                        <!-- 模块卡片 2：随手备忘守护 -->
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
-                            <StackPanel>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-
-                                    <Button Grid.Column="0"
-                                            Style="{StaticResource SidebarCardActionButtonStyle}"
-                                            Click="BtnOpenTodoGuard_Click"
-                                            ToolTip="点击打开「随手备忘守护」待办管理窗口">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <TextBlock Text="📝" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="随手备忘守护" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
-
-                                    <Button Grid.Column="1"
-                                            Content="＋ 速记"
-                                            Click="BtnQuickAddTodo_Click"
-                                            FontSize="11"
-                                            FontWeight="SemiBold"
-                                            Foreground="#1D4ED8"
-                                            Background="#EFF6FF"
-                                            BorderBrush="#BFDBFE"
-                                            BorderThickness="1"
-                                            Padding="7,2"
-                                            Cursor="Hand"
-                                            ToolTip="打开 3 秒极速记一笔微浮窗">
-                                        <Button.Template>
-                                            <ControlTemplate TargetType="{x:Type Button}">
-                                                <Border x:Name="bd"
-                                                        Background="{TemplateBinding Background}"
-                                                        BorderBrush="{TemplateBinding BorderBrush}"
-                                                        BorderThickness="{TemplateBinding BorderThickness}"
-                                                        CornerRadius="10"
-                                                        Padding="{TemplateBinding Padding}">
-                                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                </Border>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="bd" Property="Background" Value="#DBEAFE"/>
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
-                                            </ControlTemplate>
-                                        </Button.Template>
-                                    </Button>
-                                </Grid>
-
-                                <Button Style="{StaticResource SidebarCardActionButtonStyle}"
-                                        Click="BtnOpenTodoGuard_Click"
-                                        Margin="0,6,0,0"
-                                        ToolTip="点击管理静默收纳与定时提醒待办">
-                                    <DockPanel LastChildFill="True">
-                                        <TextBlock DockPanel.Dock="Right" Text="管理 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                                        <TextBlock Text="{Binding TodoGuardSummary}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Foreground" Value="#64748B"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding HasDueTodos}" Value="True">
-                                                            <Setter Property="Foreground" Value="#BE123C"/>
-                                                            <Setter Property="FontWeight" Value="SemiBold"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-                                    </DockPanel>
-                                </Button>
-                            </StackPanel>
-                        </Border>
-
-                        <!-- 模块卡片 3：信用满分守护 -->
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
-                            <Button Style="{StaticResource SidebarCardActionButtonStyle}"
-                                    Click="BtnOpenCreditGuard_Click"
-                                    ToolTip="点击打开「信用满分守护」信用卡及银行小贷备忘配置界面">
-                                <StackPanel>
-                                    <DockPanel LastChildFill="False">
-                                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                                            <TextBlock Text="✨" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="信用满分守护" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                        <TextBlock DockPanel.Dock="Right" Text="管理 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" VerticalAlignment="Center"/>
-                                    </DockPanel>
-                                    <TextBlock Text="{Binding CreditGuardSummary}" FontSize="11" Foreground="#64748B" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
+                            <Button Grid.Column="0"
+                                    Style="{StaticResource SidebarCardActionButtonStyle}"
+                                    Click="BtnOpenDesktopLayout_Click"
+                                    ToolTip="点击打开「桌面图标管理」窗口（布局快照恢复、换屏自动记忆与空闲自动隐藏）">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="🖥" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="桌面图标管理" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Button>
-                        </Border>
 
-                        <!-- 模块卡片 4：桌面图标自动隐藏 -->
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
-                            <StackPanel>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
+                            <Button Grid.Column="1"
+                                    Content="💾 保存"
+                                    Style="{StaticResource SidebarQuickPillButtonStyle}"
+                                    Command="{Binding SaveLayoutCommand}"
+                                    ToolTip="一键保存当前桌面图标布局与多屏快照"/>
+                        </Grid>
 
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <TextBlock Text="⏱" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                        <TextBlock Text="自动隐藏图标" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
-                                    </StackPanel>
-
-                                    <CheckBox Grid.Column="1"
-                                              Style="{StaticResource ModernToggleSwitchStyle}"
-                                              IsChecked="{Binding IsAutoHideEnabled}"
-                                              ToolTip="空闲时自动隐藏桌面图标，点击桌面空白处恢复；&#x0a;右键右下角托盘图标可自定义等待时长与唤醒手势。"/>
-                                </Grid>
-
-                                <TextBlock Text="{Binding AutoHideSummary}" FontSize="11" Margin="0,6,0,0" TextTrimming="CharacterEllipsis">
+                        <Button Style="{StaticResource SidebarCardActionButtonStyle}"
+                                Click="BtnOpenDesktopLayout_Click"
+                                Margin="0,6,0,0"
+                                ToolTip="点击管理桌面布局快照、分屏截图与自动记忆设置">
+                            <DockPanel LastChildFill="True">
+                                <TextBlock DockPanel.Dock="Right" Text="管理 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding DesktopLayoutSummary}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
                                             <Setter Property="Foreground" Value="#64748B"/>
@@ -497,444 +221,302 @@
                                                     <Setter Property="Foreground" Value="#15803D"/>
                                                     <Setter Property="FontWeight" Value="Medium"/>
                                                 </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
-                            </StackPanel>
-                        </Border>
-
-                        <!-- 模块卡片 5：晃动放大鼠标 -->
-                        <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10">
-                            <StackPanel>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <TextBlock Text="🖱" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                        <TextBlock Text="晃动放大鼠标" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
-                                    </StackPanel>
-
-                                    <CheckBox Grid.Column="1"
-                                              Style="{StaticResource ModernToggleSwitchStyle}"
-                                              IsChecked="{Binding IsCursorShakeLocateEnabled}"
-                                              ToolTip="快速来回晃动鼠标时原地弹性放大定位指针；&#x0a;基于 Raw Input 只读监听，平时 0 渲染占用、0 鼠标卡顿，自动避让全屏应用与拖拽操作。"/>
-                                </Grid>
-
-                                <TextBlock Text="{Binding CursorShakeLocateSummary}" FontSize="11" Margin="0,6,0,0" TextTrimming="CharacterEllipsis">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock">
-                                            <Setter Property="Foreground" Value="#64748B"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsCursorShakeLocateEnabled}" Value="True">
-                                                    <Setter Property="Foreground" Value="#15803D"/>
-                                                    <Setter Property="FontWeight" Value="Medium"/>
+                                                <DataTrigger Binding="{Binding IsAutoArrangeActive}" Value="True">
+                                                    <Setter Property="Foreground" Value="#DC2626"/>
+                                                    <Setter Property="FontWeight" Value="SemiBold"/>
                                                 </DataTrigger>
                                             </Style.Triggers>
                                         </Style>
                                     </TextBlock.Style>
                                 </TextBlock>
-
-                                <Grid Margin="0,8,0,0"
-                                      Visibility="{Binding IsCursorShakeLocateEnabled, Converter={StaticResource BoolToVisConverter}}">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="1.35*"/>
-                                        <ColumnDefinition Width="6"/>
-                                        <ColumnDefinition Width="0.65*"/>
-                                    </Grid.ColumnDefinitions>
-
-                                    <StackPanel Grid.Column="0">
-                                        <TextBlock Text="灵敏度" FontSize="10.5" Foreground="#64748B" Margin="1,0,0,3"/>
-                                        <ComboBox Height="26"
-                                                  FontSize="11.5"
-                                                  ItemsSource="{Binding CursorShakeSensitivityOptions}"
-                                                  DisplayMemberPath="Label"
-                                                  SelectedValuePath="Value"
-                                                  SelectedValue="{Binding CursorShakeSensitivity, Mode=TwoWay}"
-                                                  ToolTip="调整触发放大定位所需的晃动幅度与折返次数"/>
-                                    </StackPanel>
-
-                                    <StackPanel Grid.Column="2">
-                                        <TextBlock Text="放大倍数" FontSize="10.5" Foreground="#64748B" Margin="1,0,0,3"/>
-                                        <ComboBox Height="26"
-                                                  FontSize="11.5"
-                                                  ItemsSource="{Binding CursorShakeScaleOptions}"
-                                                  DisplayMemberPath="Label"
-                                                  SelectedValuePath="Value"
-                                                  SelectedValue="{Binding CursorShakeMaxScale, Mode=TwoWay}"
-                                                  ToolTip="设置光标晃动定位时的最大放大倍数"/>
-                                    </StackPanel>
-                                </Grid>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                </ScrollViewer>
-
-                <!-- 底部偏好与工具 -->
-                <Border Grid.Row="3" Padding="14,10,14,12" BorderBrush="#F1F5F9" BorderThickness="0,1,0,0" Background="#FAFBFC">
-                    <StackPanel>
-                        <CheckBox Content="📸 原生穿透截屏 (推荐)"
-                                  IsChecked="{Binding UseRealDesktopCapture}"
-                                  FontSize="11.5" Foreground="#475569"
-                                  Margin="0,0,0,6"
-                                  ToolTip="【勾选】：直接向桌面底层图层请求原生渲染 (推荐)&#x0a;【取消】：使用后台全息重绘引擎 (备用方案)"/>
-                        <CheckBox Content="🚀 开机自启动托盘守护"
-                                  IsChecked="{Binding IsAutoStartupEnabled}"
-                                  FontSize="11.5" Foreground="#475569"
-                                  Margin="0,0,0,6"
-                                  ToolTip="开机后自动静默常驻右下角托盘，保障桌面隐藏、离席锁屏与信用提醒持续生效"/>
-                        <CheckBox Content="🧠 记忆各屏幕/分辨率布局"
-                                  IsChecked="{Binding AutoMemoryDesktopLayoutEnabled}"
-                                  FontSize="11.5" Foreground="#475569"
-                                  Margin="0,0,0,6"
-                                  ToolTip="在桌面稳态时静默记住当前显示器组合、分辨率与图标大小，切换乱排瞬间绝不覆盖好档案"/>
-                        <CheckBox Content="🔄 换屏/改分辨率自动恢复"
-                                  IsChecked="{Binding AutoSwitchLayoutOnDisplayChange}"
-                                  FontSize="11.5" Foreground="#475569"
-                                  Margin="0,0,0,10"
-                                  ToolTip="插拔外接显示器或修改分辨率后，等待桌面就绪自动原样恢复对应环境的图标大小与位置"/>
-
-                        <UniformGrid Columns="2">
-                            <Button Content="📂 截图目录"
-                                    Style="{StaticResource SidebarFooterButtonStyle}"
-                                    Command="{Binding OpenScreenshotFolderCommand}"
-                                    Margin="0,0,4,0"
-                                    ToolTip="打开布局快照截图文件夹"/>
-                            <Button Content="📋 运行日志"
-                                    Style="{StaticResource SidebarFooterButtonStyle}"
-                                    Command="{Binding ViewLogFileCommand}"
-                                    Margin="4,0,0,0"
-                                    ToolTip="查看程序运行日志 (app.log)"/>
-                        </UniformGrid>
+                            </DockPanel>
+                        </Button>
                     </StackPanel>
                 </Border>
-            </Grid>
-        </Border>
 
-        <!-- 右侧主工作区：桌面布局快照管理 -->
-        <Grid Grid.Column="1" Margin="16,14,16,12">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="*"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
+                <!-- 模块卡片 2：智能离席自动锁屏 -->
+                <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
 
-            <!-- 0. 主操作工具栏 -->
-            <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,9">
-                <Border.Effect>
-                    <DropShadowEffect ShadowDepth="1" BlurRadius="5" Opacity="0.06" Color="#000000"/>
-                </Border.Effect>
-                <DockPanel LastChildFill="False">
-                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                        <Button Content="💾 保存当前布局" Style="{StaticResource SaveButtonStyle}"
-                                Command="{Binding SaveLayoutCommand}"
-                                ToolTip="抓取当前桌面所有图标坐标与图标尺寸并保存为快照&#x0a;（含桌面原生截图，支持多屏独立存档）"
-                                Margin="0,0,8,0"/>
-                        <Button Content="🔄 恢复选中布局" Style="{StaticResource RestoreButtonStyle}"
-                                Command="{Binding RestoreLayoutCommand}"
-                                ToolTip="将桌面图标大小与坐标恢复至选中快照&#x0a;（恢复前自动保留撤销点，支持一键撤销）"
-                                Margin="0,0,8,0"/>
-                        <Button Content="↩ 撤销" Style="{StaticResource ToolButtonStyle}"
-                                Command="{Binding UndoLastRestoreCommand}"
-                                ToolTip="一键撤回上一次布局恢复，回到恢复前的桌面现场"/>
+                            <Button Grid.Column="0"
+                                    Style="{StaticResource SidebarCardActionButtonStyle}"
+                                    Click="BtnOpenSmartLock_Click"
+                                    ToolTip="点击打开「智能离席自动锁屏」配置与摄像头实时测试子界面">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="🔒" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="智能离席锁屏" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Content="⏸ 暂停"
+                                        Style="{StaticResource SidebarCardActionButtonStyle}"
+                                        IsEnabled="{Binding IsSmartLockGuarding}"
+                                        Click="BtnPauseSmartLock_Click"
+                                        ToolTip="限时暂停离席锁屏，到期自动恢复"/>
+                                <Button Content="↻ 恢复"
+                                        Style="{StaticResource SidebarCardActionButtonStyle}"
+                                        IsEnabled="{Binding IsSmartLockPaused}"
+                                        Click="BtnResumeSmartLock_Click"
+                                        Margin="8,0,0,0"
+                                        ToolTip="立即恢复离席锁屏守护"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <Button Style="{StaticResource SidebarCardActionButtonStyle}"
+                                Click="BtnOpenSmartLock_Click"
+                                Margin="0,6,0,0"
+                                ToolTip="点击打开配置与测试页面">
+                            <DockPanel LastChildFill="True">
+                                <TextBlock DockPanel.Dock="Right" Text="配置 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding SmartLockSummary}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="#64748B"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsSmartLockGuarding}" Value="True">
+                                                    <Setter Property="Foreground" Value="#15803D"/>
+                                                    <Setter Property="FontWeight" Value="Medium"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding IsSmartLockPaused}" Value="True">
+                                                    <Setter Property="Foreground" Value="#B45309"/>
+                                                    <Setter Property="FontWeight" Value="SemiBold"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </DockPanel>
+                        </Button>
                     </StackPanel>
+                </Border>
 
-                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
-                        <Button Content="✏ 重命名" Style="{StaticResource ToolButtonStyle}"
-                                Command="{Binding RenameLayoutCommand}"
-                                ToolTip="修改选中快照的名称" Margin="0,0,6,0"/>
-                        <Button Content="🗑 删除" Style="{StaticResource ToolButtonStyle}"
-                                Command="{Binding DeleteLayoutCommand}"
-                                ToolTip="删除选中快照及其截图文件" Margin="0,0,6,0"/>
-                        <Button Content="⟳ 刷新" Style="{StaticResource ToolButtonStyle}"
-                                Command="{Binding RefreshStatusCommand}"
-                                ToolTip="刷新自动排列检测、图标可见性与屏幕拓扑状态"/>
+                <!-- 模块卡片 3：随手备忘守护 -->
+                <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <Button Grid.Column="0"
+                                    Style="{StaticResource SidebarCardActionButtonStyle}"
+                                    Click="BtnOpenTodoGuard_Click"
+                                    ToolTip="点击打开「随手备忘守护」待办管理窗口">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="📝" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="随手备忘守护" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Button Grid.Column="1"
+                                    Content="＋ 速记"
+                                    Style="{StaticResource SidebarQuickPillButtonStyle}"
+                                    Click="BtnQuickAddTodo_Click"
+                                    ToolTip="打开 3 秒极速记一笔微浮窗"/>
+                        </Grid>
+
+                        <Button Style="{StaticResource SidebarCardActionButtonStyle}"
+                                Click="BtnOpenTodoGuard_Click"
+                                Margin="0,6,0,0"
+                                ToolTip="点击管理静默收纳与定时提醒待办">
+                            <DockPanel LastChildFill="True">
+                                <TextBlock DockPanel.Dock="Right" Text="管理 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding TodoGuardSummary}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="#64748B"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding HasDueTodos}" Value="True">
+                                                    <Setter Property="Foreground" Value="#BE123C"/>
+                                                    <Setter Property="FontWeight" Value="SemiBold"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </DockPanel>
+                        </Button>
                     </StackPanel>
-                </DockPanel>
-            </Border>
+                </Border>
 
-            <!-- 1. 桌面实时环境状态栏 -->
-            <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="12,7" Margin="0,0,0,9">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
+                <!-- 模块卡片 4：信用满分守护 -->
+                <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
+                    <Button Style="{StaticResource SidebarCardActionButtonStyle}"
+                            Click="BtnOpenCreditGuard_Click"
+                            ToolTip="点击打开「信用满分守护」信用卡及银行小贷备忘配置界面">
+                        <StackPanel>
+                            <DockPanel LastChildFill="False">
+                                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                                    <TextBlock Text="✨" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="信用满分守护" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock DockPanel.Dock="Right" Text="管理 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock Text="{Binding CreditGuardSummary}" FontSize="11" Foreground="#64748B" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                    </Button>
+                </Border>
 
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse Width="8" Height="8" Margin="0,0,6,0" VerticalAlignment="Center">
-                            <Ellipse.Style>
-                                <Style TargetType="Ellipse">
-                                    <Setter Property="Fill" Value="#22C55E"/>
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding IsAutoArrangeActive}" Value="True">
-                                            <Setter Property="Fill" Value="#EF4444"/>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Ellipse.Style>
-                        </Ellipse>
-                        <TextBlock VerticalAlignment="Center" FontSize="12">
+                <TextBlock Text="桌面轻增强"
+                           FontSize="11"
+                           FontWeight="SemiBold"
+                           Foreground="#94A3B8"
+                           Margin="4,10,0,8"/>
+
+                <!-- 模块卡片 5：晃动放大鼠标 -->
+                <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="🖱" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="晃动放大鼠标" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                            </StackPanel>
+
+                            <CheckBox Grid.Column="1"
+                                      Style="{StaticResource ModernToggleSwitchStyle}"
+                                      IsChecked="{Binding IsCursorShakeLocateEnabled}"
+                                      ToolTip="快速来回晃动鼠标时原地弹性放大定位指针；&#x0a;基于 Raw Input 只读监听，平时 0 渲染占用、0 鼠标卡顿，自动避让全屏应用与拖拽操作。"/>
+                        </Grid>
+
+                        <TextBlock Text="{Binding CursorShakeLocateSummary}" FontSize="11" Margin="0,6,0,0" TextTrimming="CharacterEllipsis">
                             <TextBlock.Style>
                                 <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="自动排列: 关闭"/>
                                     <Setter Property="Foreground" Value="#64748B"/>
                                     <Style.Triggers>
-                                        <DataTrigger Binding="{Binding IsAutoArrangeActive}" Value="True">
-                                            <Setter Property="Text" Value="⚠ 自动排列: 开启"/>
-                                            <Setter Property="Foreground" Value="#DC2626"/>
-                                            <Setter Property="FontWeight" Value="Bold"/>
+                                        <DataTrigger Binding="{Binding IsCursorShakeLocateEnabled}" Value="True">
+                                            <Setter Property="Foreground" Value="#15803D"/>
+                                            <Setter Property="FontWeight" Value="Medium"/>
                                         </DataTrigger>
                                     </Style.Triggers>
                                 </Style>
                             </TextBlock.Style>
                         </TextBlock>
-                        <Border Width="1" Background="#E2E8F0" Margin="14,2" Height="14" VerticalAlignment="Center"/>
-                    </StackPanel>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button Style="{StaticResource StatusPillButtonStyle}"
-                                Command="{Binding ToggleDesktopIconsCommand}"
-                                ToolTip="点击可立即切换桌面图标的显示 / 隐藏状态">
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <Ellipse Width="8" Height="8" Margin="0,0,6,0" VerticalAlignment="Center">
-                                    <Ellipse.Style>
-                                        <Style TargetType="Ellipse">
-                                            <Setter Property="Fill" Value="#22C55E"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding AreIconsVisible}" Value="False">
-                                                    <Setter Property="Fill" Value="#F59E0B"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Ellipse.Style>
-                                </Ellipse>
-                                <TextBlock VerticalAlignment="Center" FontSize="12">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock">
-                                            <Setter Property="Text" Value="桌面图标: 显示"/>
-                                            <Setter Property="Foreground" Value="#64748B"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding AreIconsVisible}" Value="False">
-                                                    <Setter Property="Text" Value="桌面图标: 已隐藏"/>
-                                                    <Setter Property="Foreground" Value="#D97706"/>
-                                                    <Setter Property="FontWeight" Value="Bold"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
+                        <Grid Margin="0,8,0,0"
+                              Visibility="{Binding IsCursorShakeLocateEnabled, Converter={StaticResource BoolToVisConverter}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.35*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="0.65*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="灵敏度" FontSize="10.5" Foreground="#64748B" Margin="1,0,0,3"/>
+                                <ComboBox Height="26"
+                                          FontSize="11.5"
+                                          ItemsSource="{Binding CursorShakeSensitivityOptions}"
+                                          DisplayMemberPath="Label"
+                                          SelectedValuePath="Value"
+                                          SelectedValue="{Binding CursorShakeSensitivity, Mode=TwoWay}"
+                                          ToolTip="调整触发放大定位所需的晃动幅度与折返次数"/>
                             </StackPanel>
-                        </Button>
-                        <Border Width="1" Background="#E2E8F0" Margin="10,2,14,2" Height="14" VerticalAlignment="Center"/>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="放大倍数" FontSize="10.5" Foreground="#64748B" Margin="1,0,0,3"/>
+                                <ComboBox Height="26"
+                                          FontSize="11.5"
+                                          ItemsSource="{Binding CursorShakeScaleOptions}"
+                                          DisplayMemberPath="Label"
+                                          SelectedValuePath="Value"
+                                          SelectedValue="{Binding CursorShakeMaxScale, Mode=TwoWay}"
+                                          ToolTip="设置光标晃动定位时的最大放大倍数"/>
+                            </StackPanel>
+                        </Grid>
                     </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
 
-                    <DockPanel Grid.Column="2" LastChildFill="True" VerticalAlignment="Center">
-                        <TextBlock DockPanel.Dock="Left" Text="🖥" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+        <!-- Row 2：底部全局栏 -->
+        <Border Grid.Row="2" Padding="14,10,14,12" BorderBrush="#F1F5F9" BorderThickness="0,1,0,0" Background="#FAFBFC">
+            <DockPanel LastChildFill="False">
+                <CheckBox DockPanel.Dock="Left"
+                          Content="🚀 开机自启动托盘守护"
+                          IsChecked="{Binding IsAutoStartupEnabled}"
+                          FontSize="11.5" Foreground="#475569"
+                          VerticalAlignment="Center"
+                          ToolTip="开机后自动静默常驻右下角托盘，保障桌面隐藏、离席锁屏与信用提醒持续生效"/>
+                <Button DockPanel.Dock="Right"
+                        Content="📋 运行日志"
+                        Style="{StaticResource SidebarFooterButtonStyle}"
+                        Command="{Binding ViewLogFileCommand}"
+                        Padding="10,5"
+                        ToolTip="查看程序运行日志 (app.log)"/>
+            </DockPanel>
+        </Border>
+            </Grid>
+        </Border>
+
+        <!-- 右侧：极简预留工作区（先保持留白，后续按需承载扩展内容） -->
+        <Grid Grid.Column="1" Background="#F1F5F9" Margin="20,16,20,12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- 中央极简占位提示 -->
+            <StackPanel Grid.Row="0"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        MaxWidth="420">
+                <Image Source="/app.png"
+                       Width="48" Height="48"
+                       Opacity="0.88"
+                       RenderOptions.BitmapScalingMode="HighQuality"
+                       HorizontalAlignment="Center"
+                       Margin="0,0,0,14"/>
+                <TextBlock Text="桌面守护工具箱"
+                           FontSize="16"
+                           FontWeight="SemiBold"
+                           Foreground="#334155"
+                           HorizontalAlignment="Center"/>
+                <TextBlock Text="点击左侧任意功能卡片打开对应的独立管理窗口，或在系统托盘中快速控制后台守护。"
+                           FontSize="12.5"
+                           Foreground="#94A3B8"
+                           TextAlignment="Center"
+                           TextWrapping="Wrap"
+                           LineHeight="20"
+                           Margin="0,8,0,16"/>
+
+                <!-- 当前屏幕环境轻量胶囊（复用已有 TopologySummary 绑定） -->
+                <Border Background="#FFFFFF"
+                        BorderBrush="#E2E8F0"
+                        BorderThickness="1"
+                        CornerRadius="14"
+                        Padding="14,6"
+                        HorizontalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="🖥" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
                         <TextBlock Text="{Binding TopologySummary}"
-                                   ToolTip="{Binding TopologySummary}"
                                    FontSize="12"
-                                   Foreground="#475569"
+                                   Foreground="#64748B"
                                    VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis"/>
-                    </DockPanel>
-                </Grid>
-            </Border>
+                                   TextTrimming="CharacterEllipsis"
+                                   MaxWidth="360"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
 
-            <!-- 2. 自动排列警告横幅 -->
-            <Border Grid.Row="2" Background="#FEF3C7" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,8"
-                    Visibility="{Binding IsAutoArrangeActive, Converter={StaticResource BoolToVisConverter}}">
-                <TextBlock Text="⚠️ 当前桌面已勾选【自动排列图标】！在此模式下恢复操作会被系统强制重排覆盖。请先在桌面右键 → 查看 → 取消勾选【自动排列图标】。"
-                           Foreground="#92400E" FontWeight="SemiBold" TextWrapping="Wrap" FontSize="12"/>
-            </Border>
-
-            <!-- 3. 跨拓扑/引力吸附通知横幅 -->
-            <Border Grid.Row="3" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,8"
-                    Visibility="{Binding HasClampedNotice, Converter={StaticResource BoolToVisConverter}}">
-                <TextBlock Text="{Binding ClampedNotice}" Foreground="#1E40AF" FontWeight="SemiBold" FontSize="12"/>
-            </Border>
-
-            <!-- 4. 布局快照列表 -->
-            <Border Grid.Row="4" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
-                <Border.Effect>
-                    <DropShadowEffect ShadowDepth="1" BlurRadius="5" Opacity="0.06" Color="#000000"/>
-                </Border.Effect>
-                <DataGrid ItemsSource="{Binding Snapshots}"
-                          SelectedItem="{Binding SelectedSnapshot}"
-                          AutoGenerateColumns="False"
-                          IsReadOnly="True"
-                          SelectionMode="Single"
-                          GridLinesVisibility="Horizontal"
-                          HorizontalGridLinesBrush="#F1F5F9"
-                          AlternationCount="2"
-                          HeadersVisibility="Column"
-                          BorderThickness="0"
-                          Background="Transparent"
-                          CanUserResizeRows="False"
-                          SelectionUnit="FullRow"
-                          MouseDoubleClick="DataGrid_MouseDoubleClick">
-                    <DataGrid.ContextMenu>
-                        <ContextMenu>
-                            <MenuItem Header="🔄  恢复此布局" Command="{Binding RestoreLayoutCommand}" FontWeight="Bold"/>
-                            <MenuItem Header="📌  设为当前屏幕环境默认布局" Command="{Binding PinSnapshotToCurrentTopologyCommand}"/>
-                            <Separator/>
-                            <MenuItem Header="🖼  查看桌面截图 (并排全景)" Command="{Binding ViewScreenshotCommand}"/>
-                            <MenuItem Header="🖥  查看主屏截图 (DISPLAY1)" Command="{Binding ViewSpecificScreenshotCommand}" CommandParameter="DISPLAY1"/>
-                            <MenuItem Header="🖥  查看副屏截图 (DISPLAY2)" Command="{Binding ViewSpecificScreenshotCommand}" CommandParameter="DISPLAY2"/>
-                            <MenuItem Header="📂  打开截图存放目录" Command="{Binding OpenScreenshotFolderCommand}"/>
-                            <MenuItem Header="📋  查看运行日志" Command="{Binding ViewLogFileCommand}"/>
-                            <Separator/>
-                            <MenuItem Header="✏  重命名" Command="{Binding RenameLayoutCommand}"/>
-                            <MenuItem Header="🗑  删除快照" Command="{Binding DeleteLayoutCommand}" views:ModernContextMenu.IsDanger="True"/>
-                        </ContextMenu>
-                    </DataGrid.ContextMenu>
-                    <DataGrid.Columns>
-                        <!-- 快照名称 + 精确状态徽标（✓ 当前 / 📌 默认） -->
-                        <DataGridTemplateColumn Header="快照名称" Width="1.7*" MinWidth="185">
-                            <DataGridTemplateColumn.CellTemplate>
-                                <DataTemplate>
-                                    <DockPanel LastChildFill="True">
-                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
-                                            <Border Background="#DCFCE7"
-                                                    BorderBrush="#86EFAC"
-                                                    BorderThickness="1"
-                                                    CornerRadius="9"
-                                                    Padding="6,1"
-                                                    Margin="0,0,4,0"
-                                                    VerticalAlignment="Center"
-                                                    Visibility="{Binding IsCurrentDesktopLayout, Converter={StaticResource BoolToVisConverter}}"
-                                                    ToolTip="与当前实时桌面的屏幕拓扑、图标数量、图标大小及全部坐标完全一致">
-                                                <TextBlock Text="✓ 当前" FontSize="10.5" FontWeight="SemiBold" Foreground="#15803D"/>
-                                            </Border>
-                                            <Border Background="#EFF6FF"
-                                                    BorderBrush="#93C5FD"
-                                                    BorderThickness="1"
-                                                    CornerRadius="9"
-                                                    Padding="6,1"
-                                                    VerticalAlignment="Center"
-                                                    Visibility="{Binding IsPinnedForCurrentTopology, Converter={StaticResource BoolToVisConverter}}"
-                                                    ToolTip="已设为当前屏幕环境的默认自动恢复布局">
-                                                <TextBlock Text="📌 默认" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8"/>
-                                            </Border>
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding Name}"
-                                                   FontWeight="Medium"
-                                                   Foreground="#0F172A"
-                                                   TextTrimming="CharacterEllipsis"
-                                                   VerticalAlignment="Center"
-                                                   ToolTip="{Binding Name}"/>
-                                    </DockPanel>
-                                </DataTemplate>
-                            </DataGridTemplateColumn.CellTemplate>
-                        </DataGridTemplateColumn>
-
-                        <!-- 屏幕拓扑（完整显示不挤压） -->
-                        <DataGridTextColumn Header="屏幕拓扑" Binding="{Binding TopologySummary}" Width="1.7*" MinWidth="195">
-                            <DataGridTextColumn.ElementStyle>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Foreground" Value="#64748B"/>
-                                    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-                                    <Setter Property="ToolTip" Value="{Binding TopologySummary}"/>
-                                </Style>
-                            </DataGridTextColumn.ElementStyle>
-                        </DataGridTextColumn>
-
-                        <DataGridTextColumn Header="图标数" Binding="{Binding IconCount}" Width="66">
-                            <DataGridTextColumn.HeaderStyle>
-                                <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
-                                    <Setter Property="HorizontalContentAlignment" Value="Center"/>
-                                </Style>
-                            </DataGridTextColumn.HeaderStyle>
-                            <DataGridTextColumn.ElementStyle>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="HorizontalAlignment" Value="Center"/>
-                                    <Setter Property="Foreground" Value="#475569"/>
-                                    <Setter Property="FontWeight" Value="SemiBold"/>
-                                </Style>
-                            </DataGridTextColumn.ElementStyle>
-                        </DataGridTextColumn>
-
-                        <DataGridTemplateColumn Header="截图预览" Width="98">
-                            <DataGridTemplateColumn.HeaderStyle>
-                                <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
-                                    <Setter Property="HorizontalContentAlignment" Value="Center"/>
-                                </Style>
-                            </DataGridTemplateColumn.HeaderStyle>
-                            <DataGridTemplateColumn.CellStyle>
-                                <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
-                                    <Setter Property="Padding" Value="6,6"/>
-                                </Style>
-                            </DataGridTemplateColumn.CellStyle>
-                            <DataGridTemplateColumn.CellTemplate>
-                                <DataTemplate>
-                                    <Button Content="查看截图"
-                                            Padding="10,4"
-                                            FontSize="11.5"
-                                            Cursor="Hand"
-                                            HorizontalAlignment="Center"
-                                            Visibility="{Binding HasScreenshot, Converter={StaticResource BoolToVisConverter}}"
-                                            Command="{Binding DataContext.ViewScreenshotCommand, RelativeSource={RelativeSource AncestorType=DataGrid}}"
-                                            ToolTip="打开全尺寸桌面截图（右键行可单独查看主屏/副屏截图）">
-                                        <Button.Template>
-                                            <ControlTemplate TargetType="Button">
-                                                <Border x:Name="bd" Background="#F1F5F9"
-                                                        BorderBrush="#CBD5E1"
-                                                        BorderThickness="1"
-                                                        CornerRadius="5" Padding="{TemplateBinding Padding}">
-                                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                </Border>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="bd" Property="Background" Value="#DBEAFE"/>
-                                                        <Setter TargetName="bd" Property="BorderBrush" Value="#93C5FD"/>
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
-                                            </ControlTemplate>
-                                        </Button.Template>
-                                    </Button>
-                                </DataTemplate>
-                            </DataGridTemplateColumn.CellTemplate>
-                        </DataGridTemplateColumn>
-
-                        <DataGridTextColumn Header="保存时间" Binding="{Binding FormattedTime}" Width="144">
-                            <DataGridTextColumn.ElementStyle>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Foreground" Value="#94A3B8"/>
-                                    <Setter Property="FontSize" Value="12"/>
-                                </Style>
-                            </DataGridTextColumn.ElementStyle>
-                        </DataGridTextColumn>
-                    </DataGrid.Columns>
-                </DataGrid>
-            </Border>
-
-            <!-- 5. 底部状态栏 -->
-            <Border Grid.Row="5" Margin="2,8,2,0">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-
-                    <TextBlock Grid.Column="0" FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center">
-                        <Run Text="共 "/>
-                        <Run Text="{Binding Snapshots.Count, Mode=OneWay}" FontWeight="SemiBold" Foreground="#64748B"/>
-                        <Run Text=" 个快照 · 双击快照行可快速恢复，右键可分屏查看截图或设为默认"/>
-                    </TextBlock>
-                    <TextBlock Grid.Column="1" Text="{Binding StatusMessage}"
-                               Foreground="#475569" FontSize="11.5"
-                               VerticalAlignment="Center" TextAlignment="Right"
-                               TextTrimming="CharacterEllipsis"
-                               Margin="16,0,0,0"/>
-                </Grid>
-            </Border>
+            <!-- 底部极轻状态反馈行（便于在左侧点击「💾 保存」时直接看到操作反馈） -->
+            <TextBlock Grid.Row="1"
+                       Text="{Binding StatusMessage}"
+                       FontSize="11.5"
+                       Foreground="#64748B"
+                       HorizontalAlignment="Right"
+                       TextTrimming="CharacterEllipsis"
+                       Margin="0,8,2,0"/>
         </Grid>
     </Grid>
 </Window>
