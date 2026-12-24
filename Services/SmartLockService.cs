@@ -85,6 +85,7 @@ public sealed class SmartLockRuntimeSnapshot
     public uint SecondsUntilNextScheduledCheck { get; init; }
     public DateTime? EstimatedNextScheduledCheckUtc { get; init; }
     public int CountdownSeconds { get; init; }
+    public string? DegradedReason { get; init; }
     public IReadOnlyList<SmartLockTimingNotice> ValidationNotices { get; init; } = [];
 }
 
@@ -173,6 +174,7 @@ public static class SmartLockService
     private static SmartLockProtectionState _protectionState = SmartLockProtectionState.Guarding;
     private static DateTime? _pauseUntilUtc;
     private static DateTime? _pauseStartedUtc;
+    private static readonly object DegradedReasonLock = new();
     private static string? _degradedReason;
     private static DateTime _lastMonitorLoopTickUtc = DateTime.MinValue;
     private static long _guardStatusSequence;
@@ -318,6 +320,22 @@ public static class SmartLockService
 
     public static TimeSpan? PauseRemaining => GetPauseRemaining(_hooks.UtcNow());
 
+    public static string? DegradedReason => GetDegradedReason();
+
+    private static string? GetDegradedReason()
+    {
+        lock (DegradedReasonLock)
+        {
+            return _degradedReason;
+        }
+    }
+
+    internal static void NotifyManualCameraCheckResult(FaceDetectionResult result)
+    {
+        if (result == null || result.IsCanceled) return;
+        UpdateDegradedReasonFromResult(result);
+    }
+
     public static bool PauseProtection(TimeSpan duration) =>
         TransitionTo(SmartLockProtectionState.Paused, duration, ProtectionTransitionTrigger.ManualPause);
 
@@ -344,7 +362,7 @@ public static class SmartLockService
             PauseStartedUtc = _pauseStartedUtc,
             PauseUntilUtc = _pauseUntilUtc,
             SelfCheckPassed = selfCheckPassed,
-            DegradedReason = _degradedReason,
+            DegradedReason = GetDegradedReason(),
             ExplicitShutdown = _isShuttingDown
         };
     }
@@ -371,35 +389,75 @@ public static class SmartLockService
         settings.SmartLockSafetySchemaVersion = CurrentSmartLockSafetySchemaVersion;
     }
 
+    private static void SetDegradedReason(string? next)
+    {
+        string? normalizedNext = string.IsNullOrWhiteSpace(next) ? null : next;
+        string? prev;
+        lock (DegradedReasonLock)
+        {
+            prev = _degradedReason;
+            if (string.Equals(prev, normalizedNext, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _degradedReason = normalizedNext;
+        }
+
+        if (normalizedNext == null)
+        {
+            AppLogger.Info($"[SmartLock] 保护退化已恢复清除 (原原因: {prev})");
+        }
+        else
+        {
+            AppLogger.Warn($"[SmartLock] 进入保护退化: {normalizedNext}");
+        }
+
+        var handlers = StateChanged;
+        if (handlers == null) return;
+        foreach (Action handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("[SmartLock] 保护退化状态变更通知订阅者异常（已隔离，不影响安全锁屏判定）", ex);
+            }
+        }
+    }
+
     /// <summary>
     /// 依据最近一次摄像头检测结果更新“保护退化”原因；检测成功即清除退化标记，任何失败都只进入退化而非永久关闭。
     /// </summary>
     private static void UpdateDegradedReasonFromResult(FaceDetectionResult result)
     {
         if (result.IsCanceled) return;
+
+        string? next;
         if (result.IsSuccess)
         {
-            _degradedReason = null;
-            return;
+            next = null;
         }
-
-        if (result.IsCameraHardwareMissing)
+        else if (result.IsCameraHardwareMissing)
         {
-            _degradedReason = "摄像头硬件缺失或已断开，离席检测能力退化";
+            next = "摄像头硬件缺失或已断开，离席检测能力退化";
         }
         else if (result.IsCameraObstructed)
         {
-            _degradedReason = "摄像头画面全黑或被遮挡，离席检测能力退化";
+            next = "摄像头画面全黑或被遮挡，离席检测能力退化";
         }
         else if (result.IsCameraBusy)
         {
-            _degradedReason = "摄像头被其他应用独占占用，离席检测暂时不可用";
+            next = "摄像头被其他应用独占占用，离席检测暂时不可用";
         }
         else
         {
             string message = string.IsNullOrWhiteSpace(result.Message) ? "未知检测错误" : result.Message;
-            _degradedReason = $"摄像头检测失败，离席检测能力退化: {message}";
+            next = $"摄像头检测失败，离席检测能力退化: {message}";
         }
+
+        SetDegradedReason(next);
     }
 
     public static SmartLockTimingConfig TimingConfig => _timing.Config;
@@ -1042,6 +1100,7 @@ public static class SmartLockService
             SecondsUntilNextScheduledCheck = etaEval.RemainingSeconds,
             EstimatedNextScheduledCheckUtc = etaEval.EstimatedNextUtc,
             CountdownSeconds = _countdownSeconds,
+            DegradedReason = GetDegradedReason(),
             ValidationNotices = notices
         };
     }
@@ -1103,7 +1162,10 @@ public static class SmartLockService
         CloseCountdownBanner();
 
         _hooks = hooks;
-        _degradedReason = null;
+        lock (DegradedReasonLock)
+        {
+            _degradedReason = null;
+        }
         NormalizeSafetySettingsOnStartup(settings);
         _isInitialized = true;
         _isShuttingDown = false;
@@ -1695,7 +1757,10 @@ public static class SmartLockService
         if (trigger == ProtectionTransitionTrigger.Startup)
         {
             _lastMonitorLoopTickUtc = nowUtc;
-            _degradedReason = null;
+            lock (DegradedReasonLock)
+            {
+                _degradedReason = null;
+            }
         }
 
         ApplyState();
@@ -1717,6 +1782,13 @@ public static class SmartLockService
             trigger == ProtectionTransitionTrigger.ManualPause ? "#B45309" : "#15803D",
             detail);
         AppLogger.Info($"[SmartLock] {detail}");
+        string? currentDegraded = GetDegradedReason();
+        if (targetState == SmartLockProtectionState.Guarding &&
+            trigger != ProtectionTransitionTrigger.Startup &&
+            !string.IsNullOrWhiteSpace(currentDegraded))
+        {
+            AppLogger.Warn($"[SmartLock] 恢复守护时仍处于保护退化态（将在下次摄像头成功检测后自动清除）: {currentDegraded}");
+        }
         StateChanged?.Invoke();
         return true;
     }
@@ -2167,9 +2239,13 @@ public static class SmartLockService
     private static void HandleScheduledCameraFailureSafety(
         uint currentIdleSeconds,
         bool ownerMode,
-        string message)
+        string message,
+        bool updateDegradedReason = true)
     {
-        _degradedReason = $"摄像头不可用，离席检测能力退化: {message}";
+        if (updateDegradedReason)
+        {
+            SetDegradedReason($"摄像头不可用，离席检测能力退化: {message}");
+        }
         _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 摄像头未就绪，进入安全核验: {message}";
         if (_countdownSeconds <= 0)
         {
@@ -2277,7 +2353,7 @@ public static class SmartLockService
                     return;
                 }
 
-                HandleScheduledCameraFailureSafety(currentIdleAfterCheck, ownerMode, result.Message);
+                HandleScheduledCameraFailureSafety(currentIdleAfterCheck, ownerMode, result.Message, updateDegradedReason: false);
                 return;
             }
 
@@ -2845,6 +2921,18 @@ public static class SmartLockService
             if (monitorRes.IsCanceled)
             {
                 return;
+            }
+
+            if (monitorRes.FinalResult != null)
+            {
+                UpdateDegradedReasonFromResult(monitorRes.FinalResult);
+            }
+            else if (monitorRes.CameraStreamUnavailable)
+            {
+                string reasonMsg = string.IsNullOrWhiteSpace(monitorRes.Message)
+                    ? "倒计时连续流不可用"
+                    : monitorRes.Message;
+                SetDegradedReason($"摄像头不可用，离席检测能力退化: {reasonMsg}");
             }
 
             uint currentIdle = PeekEffectiveIdleSeconds();

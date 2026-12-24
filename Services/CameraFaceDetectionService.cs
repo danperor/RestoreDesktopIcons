@@ -627,73 +627,179 @@ public static class CameraFaceDetectionService
         return rawOutput.Result;
     }
 
-    private static async Task<RawCaptureOutput> DetectPresenceCoreAsync(
+    private enum CaptureAttemptStatus
+    {
+        Completed,
+        NoFrame,
+        InsufficientFrames,
+        OpenFailed,
+        OpenException,
+        CaptureException
+    }
+
+    private sealed class CaptureAttemptOutcome
+    {
+        public required CaptureAttemptStatus Status { get; init; }
+        public string DeviceName { get; init; } = "默认摄像头";
+        public bool IsSharedReadOnly { get; init; }
+        public bool ProactiveSharedReadOnly { get; init; }
+        public string? ProactiveSharedAppKey { get; init; }
+        public long ProactiveSharedStartTime { get; init; }
+        public bool HasColorSource { get; init; }
+        public bool CapturedViaFrameReader { get; init; }
+        public int AnalyzedDistinctFrames { get; init; }
+        public string FrameReaderStartStatus { get; init; } = "NotStarted";
+        public string VideoFormatDescription { get; init; } = "Unknown";
+        public bool HardwareMissing { get; init; }
+        public string ErrorMessage { get; init; } = string.Empty;
+        public Exception? Error { get; init; }
+
+        public IReadOnlyList<FaceBoxRect> DetectedBoxes { get; init; } = [];
+        public IReadOnlyList<FaceBoxRect> FarBoxes { get; init; } = [];
+        public IReadOnlyList<VerifiedFaceInfo> BestVerifiedFaces { get; init; } = [];
+        public bool IsOwnerMatched { get; init; }
+        public bool IsStrangerDetected { get; init; }
+        public double BestOwnerSimilarity { get; init; } = -1.0;
+        public string MatchedSampleLabel { get; init; } = string.Empty;
+        public long TotalInferenceMs { get; init; }
+        public int ImageWidth { get; init; }
+        public int ImageHeight { get; init; }
+        public int BestFrameWidth { get; init; }
+        public int BestFrameHeight { get; init; }
+        public int AverageLuminance { get; init; } = -1;
+        public int LuminanceSpread { get; init; } = -1;
+        public byte[]? PreviewPixels { get; init; }
+        public byte[]? LastBgraPixels { get; init; }
+        public StrangerEvidenceFrame? LatestStrangerEvidence { get; init; }
+    }
+
+    private static RawCaptureOutput BuildOpenFailedOutput(
+        CaptureAttemptOutcome attempt,
+        bool useOnnxOwnerVerify,
+        long elapsedMs) => new()
+    {
+        Result = new FaceDetectionResult
+        {
+            IsSuccess = false,
+            IsCameraHardwareMissing = attempt.HardwareMissing,
+            UsedOwnerVerification = useOnnxOwnerVerify,
+            ElapsedMilliseconds = elapsedMs,
+            DeviceName = attempt.DeviceName,
+            Message = attempt.ErrorMessage
+        }
+    };
+
+    private static RawCaptureOutput BuildUnexpectedExceptionOutput(
+        CaptureAttemptOutcome attempt,
+        bool useOnnxOwnerVerify,
+        long elapsedMs)
+    {
+        Exception ex = attempt.Error ?? new InvalidOperationException("未知摄像头异常");
+        AppLogger.Warn(
+            $"[SmartLock] 摄像头抽帧或人脸检测异常 (HRESULT=0x{ex.HResult:X8}, 设备={attempt.DeviceName}, " +
+            $"模式={(attempt.IsSharedReadOnly ? "SharedReadOnly" : "ExclusiveControl")}, 首帧={attempt.CapturedViaFrameReader}, " +
+            $"有效帧={attempt.AnalyzedDistinctFrames}, Reader={attempt.FrameReaderStartStatus}, 格式={attempt.VideoFormatDescription})",
+            ex);
+        return new RawCaptureOutput
+        {
+            Result = new FaceDetectionResult
+            {
+                IsSuccess = false,
+                UsedOwnerVerification = useOnnxOwnerVerify,
+                ElapsedMilliseconds = elapsedMs,
+                Message = $"摄像头抽帧失败: {ex.Message}"
+            }
+        };
+    }
+
+    private static async Task<CaptureAttemptOutcome> RunSingleCaptureAttemptAsync(
         string? preferredDeviceId,
         bool includePreviewImage,
         bool useOnnxOwnerVerify,
         double ownerSimilarityThreshold,
         bool captureStrangerEvidence,
-        CancellationToken cancellationToken)
+        FaceDetector? winrtDetector,
+        BitmapPixelFormat targetDetectFormat,
+        bool forceExclusive,
+        string fallbackDeviceName,
+        CancellationToken token)
     {
-        var sw = Stopwatch.StartNew();
-
-        try
-        {
-            if (!await _cameraLock.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
-            {
-                return new RawCaptureOutput
-                {
-                    Result = new FaceDetectionResult
-                    {
-                        IsSuccess = false,
-                        UsedOwnerVerification = useOnnxOwnerVerify,
-                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                        Message = "摄像头正在执行上一次检测任务，请稍候再试。"
-                    }
-                };
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            return new RawCaptureOutput
-            {
-                Result = new FaceDetectionResult
-                {
-                    IsSuccess = false,
-                    IsCanceled = true,
-                    UsedOwnerVerification = useOnnxOwnerVerify,
-                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                    Message = "摄像头检测已取消。"
-                }
-            };
-        }
-
-        // 核心层 8 秒取消截止；公开入口另有外层等待硬截止，覆盖忽略取消令牌的原生驱动调用
-        using var hardTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        hardTimeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
-        CancellationToken token = hardTimeoutCts.Token;
-
         MediaCapture? mediaCapture = null;
         SoftwareBitmap? lastCapturedBgra = null;
         SoftwareBitmap? lastDetectGrayBitmap = null;
-        string deviceName = "默认摄像头";
-        bool isSharedReadOnly = false;
+
+        string deviceName = fallbackDeviceName;
+        bool isSharedReadOnly = !forceExclusive;
+        bool proactiveSharedReadOnly = false;
+        string? proactiveSharedAppKey = null;
+        long proactiveSharedStartTime = 0;
+        bool hasColorSource = false;
         bool capturedViaFrameReader = false;
         int analyzedDistinctFrames = 0;
         string frameReaderStartStatus = "NotStarted";
         string videoFormatDescription = "Unknown";
 
+        CaptureAttemptOutcome BuildDiagnosticOutcome(
+            CaptureAttemptStatus status,
+            bool hardwareMissing = false,
+            string? errorMessage = null,
+            Exception? error = null) => new()
+        {
+            Status = status,
+            DeviceName = deviceName,
+            IsSharedReadOnly = isSharedReadOnly,
+            ProactiveSharedReadOnly = proactiveSharedReadOnly,
+            ProactiveSharedAppKey = proactiveSharedAppKey,
+            ProactiveSharedStartTime = proactiveSharedStartTime,
+            HasColorSource = hasColorSource,
+            CapturedViaFrameReader = capturedViaFrameReader,
+            AnalyzedDistinctFrames = analyzedDistinctFrames,
+            FrameReaderStartStatus = frameReaderStartStatus,
+            VideoFormatDescription = videoFormatDescription,
+            HardwareMissing = hardwareMissing,
+            ErrorMessage = errorMessage ?? string.Empty,
+            Error = error
+        };
+
         try
         {
-            FaceDetector? winrtDetector = null;
-            BitmapPixelFormat targetDetectFormat = BitmapPixelFormat.Gray8;
-            if (!useOnnxOwnerVerify)
+            (bool initOk, string openedDeviceName, bool openedSharedReadOnly, bool openedProactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
+            try
             {
-                winrtDetector = await FaceDetector.CreateAsync().AsTask(token).ConfigureAwait(false);
-                var supportedFormats = FaceDetector.GetSupportedBitmapPixelFormats();
-                targetDetectFormat = supportedFormats.Contains(BitmapPixelFormat.Gray8)
-                    ? BitmapPixelFormat.Gray8
-                    : supportedFormats.First();
+                openRes = await OpenMediaCaptureAsync(preferredDeviceId, forceExclusive, token, readOnlyDetection: true).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return BuildDiagnosticOutcome(CaptureAttemptStatus.OpenException, error: ex);
+            }
+
+            if (!openRes.initOk || openRes.captureObj == null)
+            {
+                deviceName = string.IsNullOrWhiteSpace(openRes.openedDeviceName)
+                    ? fallbackDeviceName
+                    : openRes.openedDeviceName;
+                return BuildDiagnosticOutcome(
+                    CaptureAttemptStatus.OpenFailed,
+                    hardwareMissing: openRes.hardwareMissing,
+                    errorMessage: openRes.initError);
+            }
+
+            mediaCapture = openRes.captureObj;
+            deviceName = openRes.openedDeviceName;
+            isSharedReadOnly = openRes.openedSharedReadOnly;
+            proactiveSharedReadOnly = openRes.openedProactiveSharedReadOnly;
+            if (openRes.openedProactiveSharedReadOnly)
+            {
+                proactiveSharedAppKey = openRes.openedAppKey;
+                proactiveSharedStartTime = openRes.openedStartTime;
             }
 
             List<FaceBoxRect> detectedBoxes = [];
@@ -709,13 +815,9 @@ public static class CameraFaceDetectionService
             int imgHeight = 0;
             int bestFrameWidth = 0;
             int bestFrameHeight = 0;
-            int avgLuminance = -1;
-            int luminanceSpread = -1;
             byte[]? bestPreviewPixels = null;
             StrangerEvidenceFrame? latestStrangerEvidence = null;
             byte[]? lastBgraPixels = null;
-            string? proactiveSharedAppKey = null;
-            long proactiveSharedStartTime = 0;
 
             bool EvaluateOnnxFrame(byte[] bgraPixels, int width, int height)
             {
@@ -773,344 +875,230 @@ public static class CameraFaceDetectionService
                 return verify.IsOwnerMatched || (!verify.HasEnrolledOwner && verify.HasNearFace);
             }
 
-            // 后台只读巡检第 0 轮始终以 SharedReadOnly 接入，避免依赖不完整的隐私注册表占用记录；
-            // 仅对已有明确占用证据但共享无帧的陈旧记录，第 1 轮回退 ExclusiveControl 验证。
-            for (int openAttempt = 0; openAttempt < 2; openAttempt++)
+            long firstFrameTimeout = proactiveSharedReadOnly ? SharedReadOnlyFirstFrameTimeoutMs : FirstFrameTimeoutMs;
+
+            // 筛选具备有效格式列表的彩色视频源
+            var colorSource = mediaCapture.FrameSources.Values
+                .Where(s => s.Info.SourceKind == MediaFrameSourceKind.Color && s.SupportedFormats.Count > 0)
+                .OrderByDescending(s => s.Info.MediaStreamType == MediaStreamType.VideoPreview)
+                .FirstOrDefault()
+                ?? mediaCapture.FrameSources.Values.FirstOrDefault(s => s.SupportedFormats.Count > 0);
+
+            hasColorSource = colorSource != null;
+            if (colorSource != null)
             {
-                bool forceExclusive = openAttempt > 0;
-                (bool initOk, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
+                if (!isSharedReadOnly)
+                {
+                    var curVideoFmt = colorSource.CurrentFormat?.VideoFormat;
+                    bool currentFormatAlreadyOptimal =
+                        curVideoFmt != null &&
+                        IsCpuFriendlySubtype(colorSource.CurrentFormat?.Subtype) &&
+                        curVideoFmt.Width >= 640 &&
+                        curVideoFmt.Width <= 1280;
+
+                    if (!currentFormatAlreadyOptimal)
+                    {
+                        var preferredFormat = SelectPreferredFormat(colorSource.SupportedFormats);
+                        if (preferredFormat != null && !ReferenceEquals(preferredFormat, colorSource.CurrentFormat))
+                        {
+                            try { await colorSource.SetFormatAsync(preferredFormat).AsTask(token).ConfigureAwait(false); } catch { }
+                        }
+                    }
+                }
+
+                if (isSharedReadOnly && !forceExclusive)
+                {
+                    bool isNonCpuFriendly = colorSource.CurrentFormat != null &&
+                                            !IsCpuFriendlySubtype(colorSource.CurrentFormat.Subtype);
+                    if (proactiveSharedReadOnly || isNonCpuFriendly)
+                    {
+                        firstFrameTimeout = Math.Min(firstFrameTimeout, SharedReadOnlyFirstFrameTimeoutMs);
+                    }
+                }
+
+                var diagnosticFormat = colorSource.CurrentFormat;
+                if (diagnosticFormat?.VideoFormat != null)
+                {
+                    double fps = diagnosticFormat.FrameRate.Denominator > 0
+                        ? (double)diagnosticFormat.FrameRate.Numerator / diagnosticFormat.FrameRate.Denominator
+                        : 0;
+                    videoFormatDescription = $"{diagnosticFormat.Subtype}/{diagnosticFormat.VideoFormat.Width}x{diagnosticFormat.VideoFormat.Height}@{fps:F1}fps";
+                    AppLogger.Debug($"[SmartLock] 摄像头帧源格式 (设备={deviceName}, 格式={videoFormatDescription}, 模式={(isSharedReadOnly ? "SharedReadOnly" : "ExclusiveControl")})");
+                }
+
+                MediaFrameReader? frameReader = null;
+                bool usedNativeReaderFallback = false;
                 try
                 {
-                    openRes = await OpenMediaCaptureAsync(preferredDeviceId, forceExclusive, token, readOnlyDetection: true).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    throw;
-                }
-                catch when (forceExclusive && !string.IsNullOrEmpty(proactiveSharedAppKey))
-                {
-                    // 第 0 轮共享模式无帧 + 第 1 轮独占模式也冲突，说明被其他进程硬件级独占锁定
-                    sw.Stop();
-                    return new RawCaptureOutput
-                    {
-                        Result = new FaceDetectionResult
-                        {
-                            IsSuccess = false,
-                            IsCameraBusy = true,
-                            UsedOwnerVerification = useOnnxOwnerVerify,
-                            ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                            DeviceName = deviceName,
-                            Message = $"摄像头正被其他应用 ({Path.GetFileName(proactiveSharedAppKey)}) 独占占用，本次跳过。"
-                        }
-                    };
-                }
-
-                if (!openRes.initOk || openRes.captureObj == null)
-                {
-                    // 无论第 0 轮还是第 1 轮回退独占打开失败，均完整保留硬件缺失标志与明确错误信息，避免丢弃 IsCameraHardwareMissing
-                    if (openAttempt == 0 || openRes.hardwareMissing)
-                    {
-                        sw.Stop();
-                        return new RawCaptureOutput
-                        {
-                            Result = new FaceDetectionResult
-                            {
-                                IsSuccess = false,
-                                IsCameraHardwareMissing = openRes.hardwareMissing,
-                                UsedOwnerVerification = useOnnxOwnerVerify,
-                                ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                                DeviceName = openRes.openedDeviceName,
-                                Message = openRes.initError
-                            }
-                        };
-                    }
-                    break;
-                }
-
-                if (mediaCapture != null)
-                {
-                    try { mediaCapture.Dispose(); } catch { }
-                }
-                mediaCapture = openRes.captureObj;
-                deviceName = openRes.openedDeviceName;
-                isSharedReadOnly = openRes.openedSharedReadOnly;
-                if (openRes.proactiveSharedReadOnly)
-                {
-                    proactiveSharedAppKey = openRes.openedAppKey;
-                    proactiveSharedStartTime = openRes.openedStartTime;
-                }
-                long firstFrameTimeout = openRes.proactiveSharedReadOnly ? SharedReadOnlyFirstFrameTimeoutMs : FirstFrameTimeoutMs;
-
-                // 筛选具备有效格式列表的彩色视频源
-                var colorSource = mediaCapture.FrameSources.Values
-                    .Where(s => s.Info.SourceKind == MediaFrameSourceKind.Color && s.SupportedFormats.Count > 0)
-                    .OrderByDescending(s => s.Info.MediaStreamType == MediaStreamType.VideoPreview)
-                    .FirstOrDefault()
-                    ?? mediaCapture.FrameSources.Values.FirstOrDefault(s => s.SupportedFormats.Count > 0);
-
-                if (colorSource != null)
-                {
-                    if (!isSharedReadOnly)
-                    {
-                        var curVideoFmt = colorSource.CurrentFormat?.VideoFormat;
-                        bool currentFormatAlreadyOptimal =
-                            curVideoFmt != null &&
-                            IsCpuFriendlySubtype(colorSource.CurrentFormat?.Subtype) &&
-                            curVideoFmt.Width >= 640 &&
-                            curVideoFmt.Width <= 1280;
-
-                        if (!currentFormatAlreadyOptimal)
-                        {
-                            var preferredFormat = SelectPreferredFormat(colorSource.SupportedFormats);
-                            if (preferredFormat != null && !ReferenceEquals(preferredFormat, colorSource.CurrentFormat))
-                            {
-                                try { await colorSource.SetFormatAsync(preferredFormat).AsTask(token).ConfigureAwait(false); } catch { }
-                            }
-                        }
-                    }
-
-                    var diagnosticFormat = colorSource.CurrentFormat;
-                    if (diagnosticFormat?.VideoFormat != null)
-                    {
-                        double fps = diagnosticFormat.FrameRate.Denominator > 0
-                            ? (double)diagnosticFormat.FrameRate.Numerator / diagnosticFormat.FrameRate.Denominator
-                            : 0;
-                        videoFormatDescription = $"{diagnosticFormat.Subtype}/{diagnosticFormat.VideoFormat.Width}x{diagnosticFormat.VideoFormat.Height}@{fps:F1}fps";
-                        AppLogger.Debug($"[SmartLock] 摄像头帧源格式 (设备={deviceName}, 格式={videoFormatDescription}, 模式={(isSharedReadOnly ? "SharedReadOnly" : "ExclusiveControl")})");
-                    }
-
-                    MediaFrameReader? frameReader = null;
-                    bool usedNativeReaderFallback = false;
                     try
+                    {
+                        frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource, MediaEncodingSubtypes.Bgra8).AsTask(token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        usedNativeReaderFallback = true;
+                        frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource).AsTask(token).ConfigureAwait(false);
+                    }
+
+                    var startStatus = await frameReader.StartAsync().AsTask(token).ConfigureAwait(false);
+                    frameReaderStartStatus = startStatus.ToString();
+                    if (startStatus != MediaFrameReaderStartStatus.Success && !usedNativeReaderFallback)
+                    {
+                        frameReader.Dispose();
+                        frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource).AsTask(token).ConfigureAwait(false);
+                        startStatus = await frameReader.StartAsync().AsTask(token).ConfigureAwait(false);
+                        frameReaderStartStatus = $"{startStatus} (NativeFallback)";
+                    }
+
+                    if (startStatus == MediaFrameReaderStartStatus.Success)
                     {
                         try
                         {
-                            frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource, MediaEncodingSubtypes.Bgra8).AsTask(token).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch
-                        {
-                            usedNativeReaderFallback = true;
-                            frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource).AsTask(token).ConfigureAwait(false);
-                        }
+                            var loopWatch = Stopwatch.StartNew();
+                            long? firstFrameArrivedAtMs = null;
+                            TimeSpan? lastFrameTimestamp = null;
 
-                        var startStatus = await frameReader.StartAsync().AsTask(token).ConfigureAwait(false);
-                        frameReaderStartStatus = startStatus.ToString();
-                        if (startStatus != MediaFrameReaderStartStatus.Success && !usedNativeReaderFallback)
-                        {
-                            frameReader.Dispose();
-                            frameReader = await mediaCapture.CreateFrameReaderAsync(colorSource).AsTask(token).ConfigureAwait(false);
-                            startStatus = await frameReader.StartAsync().AsTask(token).ConfigureAwait(false);
-                            frameReaderStartStatus = $"{startStatus} (NativeFallback)";
-                        }
-
-                        if (startStatus == MediaFrameReaderStartStatus.Success)
-                        {
-                            try
+                            while (true)
                             {
-                                var loopWatch = Stopwatch.StartNew();
-                                long? firstFrameArrivedAtMs = null;
-                                TimeSpan? lastFrameTimestamp = null;
-
-                                while (true)
+                                long elapsedMs = loopWatch.ElapsedMilliseconds;
+                                if (firstFrameArrivedAtMs == null
+                                        ? elapsedMs > firstFrameTimeout
+                                        : elapsedMs - firstFrameArrivedAtMs.Value > PostFirstFrameWindowMs)
                                 {
-                                    long elapsedMs = loopWatch.ElapsedMilliseconds;
-                                    if (firstFrameArrivedAtMs == null
-                                            ? elapsedMs > firstFrameTimeout
-                                            : elapsedMs - firstFrameArrivedAtMs.Value > PostFirstFrameWindowMs)
-                                    {
-                                        break;
-                                    }
-
-                                    token.ThrowIfCancellationRequested();
-
-                                    using var frameRef = frameReader.TryAcquireLatestFrame();
-                                    if (frameRef == null)
-                                    {
-                                        await Task.Delay(25, token).ConfigureAwait(false);
-                                        continue;
-                                    }
-
-                                    var frameTime = frameRef.SystemRelativeTime;
-                                    if (frameTime.HasValue && lastFrameTimestamp.HasValue && frameTime.Value == lastFrameTimestamp.Value)
-                                    {
-                                        await Task.Delay(25, token).ConfigureAwait(false);
-                                        continue;
-                                    }
-
-                                    SoftwareBitmap? rawBitmap = frameRef.VideoMediaFrame?.SoftwareBitmap;
-                                    bool ownsRawBitmap = false;
-                                    if (rawBitmap == null && frameRef.VideoMediaFrame?.Direct3DSurface != null)
-                                    {
-                                        rawBitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(frameRef.VideoMediaFrame.Direct3DSurface).AsTask(token).ConfigureAwait(false);
-                                        ownsRawBitmap = true;
-                                    }
-
-                                    if (rawBitmap == null || rawBitmap.PixelWidth <= 0 || rawBitmap.PixelHeight <= 0)
-                                    {
-                                        if (ownsRawBitmap) rawBitmap?.Dispose();
-                                        await Task.Delay(40, token).ConfigureAwait(false);
-                                        continue;
-                                    }
-
-                                    try
-                                    {
-                                        lastFrameTimestamp = frameTime;
-                                        firstFrameArrivedAtMs ??= loopWatch.ElapsedMilliseconds;
-                                        capturedViaFrameReader = true;
-                                        analyzedDistinctFrames++;
-                                        imgWidth = rawBitmap.PixelWidth;
-                                        imgHeight = rawBitmap.PixelHeight;
-
-                                        if (useOnnxOwnerVerify)
-                                        {
-                                            byte[] bgraPixels = ExtractBgra32Pixels(rawBitmap);
-                                            lastBgraPixels = bgraPixels;
-
-                                            if (EvaluateOnnxFrame(bgraPixels, imgWidth, imgHeight))
-                                            {
-                                                break;
-                                            }
-
-                                            long sinceFirstFrameMs = loopWatch.ElapsedMilliseconds - firstFrameArrivedAtMs.Value;
-                                            bool hasAnyNearFace = detectedBoxes.Count > 0;
-                                            int neededFrames = hasAnyNearFace ? MinConfirmFramesWhenNotOwner : MinConfirmFramesWhenNoFace;
-                                            long neededMs = hasAnyNearFace ? MinConfirmWindowMsWhenNotOwner : MinConfirmWindowMsWhenNoFace;
-
-                                            if (analyzedDistinctFrames >= neededFrames && sinceFirstFrameMs >= neededMs)
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        else
-                                        {
-                                            if (includePreviewImage)
-                                            {
-                                                lastCapturedBgra?.Dispose();
-                                                lastCapturedBgra = EnsureBgraPremultipliedCopy(rawBitmap);
-                                            }
-
-                                            var detectBitmap = FaceDetector.IsBitmapPixelFormatSupported(rawBitmap.BitmapPixelFormat)
-                                                ? SoftwareBitmap.Copy(rawBitmap)
-                                                : SoftwareBitmap.Convert(rawBitmap, targetDetectFormat);
-
-                                            lastDetectGrayBitmap?.Dispose();
-                                            lastDetectGrayBitmap = detectBitmap;
-
-                                            var faces = await winrtDetector!.DetectFacesAsync(detectBitmap).AsTask(token).ConfigureAwait(false);
-                                            if (ClassifyFaces(faces, rawBitmap.PixelWidth, detectedBoxes, farBoxes))
-                                            {
-                                                break;
-                                            }
-
-                                            long sinceFirstFrameMs = loopWatch.ElapsedMilliseconds - firstFrameArrivedAtMs.Value;
-                                            if (analyzedDistinctFrames >= MinConfirmFramesWhenNoFace && sinceFirstFrameMs >= MinConfirmWindowMsWhenNoFace)
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        if (ownsRawBitmap)
-                                        {
-                                            rawBitmap.Dispose();
-                                        }
-                                    }
-
-                                    await Task.Delay(95, token).ConfigureAwait(false);
+                                    break;
                                 }
-                            }
-                            finally
-                            {
-                                try { await frameReader.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+
+                                token.ThrowIfCancellationRequested();
+
+                                using var frameRef = frameReader.TryAcquireLatestFrame();
+                                if (frameRef == null)
+                                {
+                                    await Task.Delay(25, token).ConfigureAwait(false);
+                                    continue;
+                                }
+
+                                var frameTime = frameRef.SystemRelativeTime;
+                                if (frameTime.HasValue && lastFrameTimestamp.HasValue && frameTime.Value == lastFrameTimestamp.Value)
+                                {
+                                    await Task.Delay(25, token).ConfigureAwait(false);
+                                    continue;
+                                }
+
+                                SoftwareBitmap? rawBitmap = frameRef.VideoMediaFrame?.SoftwareBitmap;
+                                bool ownsRawBitmap = false;
+                                if (rawBitmap == null && frameRef.VideoMediaFrame?.Direct3DSurface != null)
+                                {
+                                    rawBitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(frameRef.VideoMediaFrame.Direct3DSurface).AsTask(token).ConfigureAwait(false);
+                                    ownsRawBitmap = true;
+                                }
+
+                                if (rawBitmap == null || rawBitmap.PixelWidth <= 0 || rawBitmap.PixelHeight <= 0)
+                                {
+                                    if (ownsRawBitmap) rawBitmap?.Dispose();
+                                    await Task.Delay(40, token).ConfigureAwait(false);
+                                    continue;
+                                }
+
+                                try
+                                {
+                                    lastFrameTimestamp = frameTime;
+                                    firstFrameArrivedAtMs ??= loopWatch.ElapsedMilliseconds;
+                                    capturedViaFrameReader = true;
+                                    analyzedDistinctFrames++;
+                                    imgWidth = rawBitmap.PixelWidth;
+                                    imgHeight = rawBitmap.PixelHeight;
+
+                                    if (useOnnxOwnerVerify)
+                                    {
+                                        byte[] bgraPixels = ExtractBgra32Pixels(rawBitmap);
+                                        lastBgraPixels = bgraPixels;
+
+                                        if (EvaluateOnnxFrame(bgraPixels, imgWidth, imgHeight))
+                                        {
+                                            break;
+                                        }
+
+                                        long sinceFirstFrameMs = loopWatch.ElapsedMilliseconds - firstFrameArrivedAtMs.Value;
+                                        bool hasAnyNearFace = detectedBoxes.Count > 0;
+                                        int neededFrames = hasAnyNearFace ? MinConfirmFramesWhenNotOwner : MinConfirmFramesWhenNoFace;
+                                        long neededMs = hasAnyNearFace ? MinConfirmWindowMsWhenNotOwner : MinConfirmWindowMsWhenNoFace;
+
+                                        if (analyzedDistinctFrames >= neededFrames && sinceFirstFrameMs >= neededMs)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        if (includePreviewImage)
+                                        {
+                                            lastCapturedBgra?.Dispose();
+                                            lastCapturedBgra = EnsureBgraPremultipliedCopy(rawBitmap);
+                                        }
+
+                                        var detectBitmap = FaceDetector.IsBitmapPixelFormatSupported(rawBitmap.BitmapPixelFormat)
+                                            ? SoftwareBitmap.Copy(rawBitmap)
+                                            : SoftwareBitmap.Convert(rawBitmap, targetDetectFormat);
+
+                                        lastDetectGrayBitmap?.Dispose();
+                                        lastDetectGrayBitmap = detectBitmap;
+
+                                        var faces = await winrtDetector!.DetectFacesAsync(detectBitmap).AsTask(token).ConfigureAwait(false);
+                                        if (ClassifyFaces(faces, rawBitmap.PixelWidth, detectedBoxes, farBoxes))
+                                        {
+                                            break;
+                                        }
+
+                                        long sinceFirstFrameMs = loopWatch.ElapsedMilliseconds - firstFrameArrivedAtMs.Value;
+                                        if (analyzedDistinctFrames >= MinConfirmFramesWhenNoFace && sinceFirstFrameMs >= MinConfirmWindowMsWhenNoFace)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    if (ownsRawBitmap)
+                                    {
+                                        rawBitmap.Dispose();
+                                    }
+                                }
+
+                                await Task.Delay(95, token).ConfigureAwait(false);
                             }
                         }
+                        finally
+                        {
+                            try { await frameReader.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+                        }
                     }
-                    finally
-                    {
-                        frameReader?.Dispose();
-                    }
                 }
-
-                bool attemptSatisfied = useOnnxOwnerVerify
-                    ? (isOwnerMatched || (detectedBoxes.Count > 0 && FaceOwnerRecognitionService.EnrolledSampleCount == 0))
-                    : detectedBoxes.Count > 0;
-
-                if (openRes.proactiveSharedReadOnly && (!capturedViaFrameReader || (!attemptSatisfied && analyzedDistinctFrames < 2)) && openAttempt == 0)
+                finally
                 {
-                    AppLogger.Debug("[SmartLock] 主动 SharedReadOnly 未获得足够视频帧（其他进程可能已停止出流），清空暂态并自动回退 ExclusiveControl 重试");
-                    capturedViaFrameReader = false;
-                    analyzedDistinctFrames = 0;
-                    detectedBoxes.Clear();
-                    farBoxes.Clear();
-                    bestVerifiedFaces.Clear();
-                    isOwnerMatched = false;
-                    isStrangerDetected = false;
-                    bestOwnerSimilarity = -1.0;
-                    matchedSampleLabel = string.Empty;
-                    bestPreviewPixels = null;
-                    latestStrangerEvidence = null;
-                    bestFrameWidth = 0;
-                    bestFrameHeight = 0;
-                    lastBgraPixels = null;
-                    lastCapturedBgra?.Dispose();
-                    lastCapturedBgra = null;
-                    lastDetectGrayBitmap?.Dispose();
-                    lastDetectGrayBitmap = null;
-                    try { mediaCapture.Dispose(); } catch { }
-                    mediaCapture = null;
-                    continue;
+                    frameReader?.Dispose();
                 }
-
-                // 若第 1 轮回退 ExclusiveControl 后成功拿到帧，说明先前的注册表记录属于陈旧未出流状态，缓存其 Start 时间戳避免后续重复等待 900ms
-                if (openAttempt == 1 && capturedViaFrameReader && !string.IsNullOrEmpty(proactiveSharedAppKey) && proactiveSharedStartTime > 0)
-                {
-                    MarkWebcamEntryAsStale(proactiveSharedAppKey, proactiveSharedStartTime);
-                }
-
-                break;
             }
 
-            bool satisfied = useOnnxOwnerVerify
+            bool attemptSatisfied = useOnnxOwnerVerify
                 ? (isOwnerMatched || (detectedBoxes.Count > 0 && FaceOwnerRecognitionService.EnrolledSampleCount == 0))
                 : detectedBoxes.Count > 0;
 
-            sw.Stop();
-
-            if (!satisfied && analyzedDistinctFrames < 2)
+            if (!capturedViaFrameReader)
             {
-                bool knownExternalOccupancy = isSharedReadOnly && !string.IsNullOrEmpty(proactiveSharedAppKey);
-                string occupancyNote = knownExternalOccupancy
-                    ? $"摄像头正被其他应用 ({Path.GetFileName(proactiveSharedAppKey)}) 使用，"
-                    : string.Empty;
-                AppLogger.Warn(
-                    $"[SmartLock] 摄像头有效帧不足 (设备={deviceName}, 模式={(isSharedReadOnly ? "SharedReadOnly" : "ExclusiveControl")}, " +
-                    $"首帧={capturedViaFrameReader}, 有效帧={analyzedDistinctFrames}, Reader={frameReaderStartStatus}, " +
-                    $"格式={videoFormatDescription}, 确认外部占用={knownExternalOccupancy})");
-                return new RawCaptureOutput
-                {
-                    Result = new FaceDetectionResult
-                    {
-                        IsSuccess = false,
-                        IsCameraBusy = knownExternalOccupancy,
-                        UsedOwnerVerification = useOnnxOwnerVerify,
-                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                        DeviceName = deviceName,
-                        Message = analyzedDistinctFrames == 0
-                            ? $"{occupancyNote}摄像头未输出有效视频帧。"
-                            : $"{occupancyNote}摄像头有效视频帧不足（仅 {analyzedDistinctFrames} 帧），本次无法安全判定。"
-                    }
-                };
+                return BuildDiagnosticOutcome(CaptureAttemptStatus.NoFrame);
             }
 
+            if (!attemptSatisfied && analyzedDistinctFrames < 2)
+            {
+                return BuildDiagnosticOutcome(CaptureAttemptStatus.InsufficientFrames);
+            }
+
+            int avgLuminance = -1;
+            int luminanceSpread = -1;
             if (useOnnxOwnerVerify && lastBgraPixels != null && imgWidth > 0 && imgHeight > 0)
             {
                 AnalyzeBgraBrightness(lastBgraPixels, imgWidth, imgHeight, out avgLuminance, out luminanceSpread);
@@ -1134,11 +1122,265 @@ public static class CameraFaceDetectionService
                 }
             }
 
+            return new CaptureAttemptOutcome
+            {
+                Status = CaptureAttemptStatus.Completed,
+                DeviceName = deviceName,
+                IsSharedReadOnly = isSharedReadOnly,
+                ProactiveSharedReadOnly = proactiveSharedReadOnly,
+                ProactiveSharedAppKey = proactiveSharedAppKey,
+                ProactiveSharedStartTime = proactiveSharedStartTime,
+                HasColorSource = hasColorSource,
+                CapturedViaFrameReader = capturedViaFrameReader,
+                AnalyzedDistinctFrames = analyzedDistinctFrames,
+                FrameReaderStartStatus = frameReaderStartStatus,
+                VideoFormatDescription = videoFormatDescription,
+                DetectedBoxes = detectedBoxes,
+                FarBoxes = farBoxes,
+                BestVerifiedFaces = bestVerifiedFaces,
+                IsOwnerMatched = isOwnerMatched,
+                IsStrangerDetected = isStrangerDetected,
+                BestOwnerSimilarity = bestOwnerSimilarity,
+                MatchedSampleLabel = matchedSampleLabel,
+                TotalInferenceMs = totalInferenceMs,
+                ImageWidth = imgWidth,
+                ImageHeight = imgHeight,
+                BestFrameWidth = bestFrameWidth,
+                BestFrameHeight = bestFrameHeight,
+                AverageLuminance = avgLuminance,
+                LuminanceSpread = luminanceSpread,
+                PreviewPixels = previewPixels,
+                LastBgraPixels = useOnnxOwnerVerify ? lastBgraPixels : null,
+                LatestStrangerEvidence = latestStrangerEvidence
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return BuildDiagnosticOutcome(CaptureAttemptStatus.CaptureException, error: ex);
+        }
+        finally
+        {
+            lastDetectGrayBitmap?.Dispose();
+            lastCapturedBgra?.Dispose();
+            if (mediaCapture != null)
+            {
+                try { mediaCapture.Dispose(); } catch { }
+            }
+        }
+    }
+
+    private static async Task<RawCaptureOutput> DetectPresenceCoreAsync(
+        string? preferredDeviceId,
+        bool includePreviewImage,
+        bool useOnnxOwnerVerify,
+        double ownerSimilarityThreshold,
+        bool captureStrangerEvidence,
+        CancellationToken cancellationToken)
+    {
+        var sw = Stopwatch.StartNew();
+
+        try
+        {
+            if (!await _cameraLock.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
+            {
+                return new RawCaptureOutput
+                {
+                    Result = new FaceDetectionResult
+                    {
+                        IsSuccess = false,
+                        UsedOwnerVerification = useOnnxOwnerVerify,
+                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                        Message = "摄像头正在执行上一次检测任务，请稍候再试。"
+                    }
+                };
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return new RawCaptureOutput
+            {
+                Result = new FaceDetectionResult
+                {
+                    IsSuccess = false,
+                    IsCanceled = true,
+                    UsedOwnerVerification = useOnnxOwnerVerify,
+                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                    Message = "摄像头检测已取消。"
+                }
+            };
+        }
+
+        // 核心层 10 秒取消截止；公开入口另有外层等待硬截止，覆盖忽略取消令牌的原生驱动调用
+        using var hardTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        hardTimeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+        CancellationToken token = hardTimeoutCts.Token;
+
+        try
+        {
+            FaceDetector? winrtDetector = null;
+            BitmapPixelFormat targetDetectFormat = BitmapPixelFormat.Gray8;
+            if (!useOnnxOwnerVerify)
+            {
+                winrtDetector = await FaceDetector.CreateAsync().AsTask(token).ConfigureAwait(false);
+                var supportedFormats = FaceDetector.GetSupportedBitmapPixelFormats();
+                targetDetectFormat = supportedFormats.Contains(BitmapPixelFormat.Gray8)
+                    ? BitmapPixelFormat.Gray8
+                    : supportedFormats.First();
+            }
+
+            // 后台只读巡检第 0 轮始终以 SharedReadOnly 接入，避免依赖不完整的隐私注册表占用记录；
+            // 每轮独立拥有并释放原生资源与暂态缓冲，绝不跨轮共享或手动清空局部变量。
+            CaptureAttemptOutcome attempt0 = await RunSingleCaptureAttemptAsync(
+                preferredDeviceId,
+                includePreviewImage,
+                useOnnxOwnerVerify,
+                ownerSimilarityThreshold,
+                captureStrangerEvidence,
+                winrtDetector,
+                targetDetectFormat,
+                forceExclusive: false,
+                fallbackDeviceName: "默认摄像头",
+                token).ConfigureAwait(false);
+
+            if (attempt0.Status == CaptureAttemptStatus.OpenFailed)
+            {
+                sw.Stop();
+                return BuildOpenFailedOutput(attempt0, useOnnxOwnerVerify, sw.ElapsedMilliseconds);
+            }
+
+            if (attempt0.Status is CaptureAttemptStatus.OpenException or CaptureAttemptStatus.CaptureException)
+            {
+                sw.Stop();
+                return BuildUnexpectedExceptionOutput(attempt0, useOnnxOwnerVerify, sw.ElapsedMilliseconds);
+            }
+
+            CaptureAttemptOutcome finalAttempt = attempt0;
+            bool canFallbackToExclusive =
+                attempt0.IsSharedReadOnly &&
+                attempt0.HasColorSource &&
+                attempt0.Status is CaptureAttemptStatus.NoFrame or CaptureAttemptStatus.InsufficientFrames;
+
+            if (canFallbackToExclusive)
+            {
+                AppLogger.Info(attempt0.ProactiveSharedReadOnly
+                    ? $"[SmartLock] 主动 SharedReadOnly 有效帧不足（首帧={attempt0.CapturedViaFrameReader}, 有效帧={attempt0.AnalyzedDistinctFrames}, 格式={attempt0.VideoFormatDescription}），回退 ExclusiveControl 重试"
+                    : $"[SmartLock] SharedReadOnly 有效帧不足（首帧={attempt0.CapturedViaFrameReader}, 有效帧={attempt0.AnalyzedDistinctFrames}, 格式={attempt0.VideoFormatDescription}），回退 ExclusiveControl 尝试切换格式");
+
+                CaptureAttemptOutcome attempt1 = await RunSingleCaptureAttemptAsync(
+                    preferredDeviceId,
+                    includePreviewImage,
+                    useOnnxOwnerVerify,
+                    ownerSimilarityThreshold,
+                    captureStrangerEvidence,
+                    winrtDetector,
+                    targetDetectFormat,
+                    forceExclusive: true,
+                    fallbackDeviceName: attempt0.DeviceName,
+                    token).ConfigureAwait(false);
+
+                if (attempt1.Status == CaptureAttemptStatus.OpenException)
+                {
+                    Exception ex = attempt1.Error ?? new InvalidOperationException("未知独占打开异常");
+                    bool hasKnownApp = !string.IsNullOrEmpty(attempt0.ProactiveSharedAppKey);
+                    bool allowBusy = attempt0.Status == CaptureAttemptStatus.NoFrame &&
+                                     (hasKnownApp || IsLikelySharingConflictException(ex));
+
+                    sw.Stop();
+                    if (allowBusy)
+                    {
+                        AppLogger.Warn(
+                            $"[SmartLock] 回退 ExclusiveControl 时命中外部占用冲突 (HRESULT=0x{ex.HResult:X8}, 设备={attempt1.DeviceName}, " +
+                            $"应用={(hasKnownApp ? Path.GetFileName(attempt0.ProactiveSharedAppKey) : "未知")})");
+                        return new RawCaptureOutput
+                        {
+                            Result = new FaceDetectionResult
+                            {
+                                IsSuccess = false,
+                                IsCameraBusy = true,
+                                UsedOwnerVerification = useOnnxOwnerVerify,
+                                ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                                DeviceName = attempt1.DeviceName,
+                                Message = hasKnownApp
+                                    ? $"摄像头正被其他应用 ({Path.GetFileName(attempt0.ProactiveSharedAppKey)}) 独占占用，本次跳过。"
+                                    : "摄像头正被其他应用独占占用，本次跳过。"
+                            }
+                        };
+                    }
+
+                    return BuildUnexpectedExceptionOutput(attempt1, useOnnxOwnerVerify, sw.ElapsedMilliseconds);
+                }
+
+                if (attempt1.Status == CaptureAttemptStatus.CaptureException)
+                {
+                    sw.Stop();
+                    return BuildUnexpectedExceptionOutput(attempt1, useOnnxOwnerVerify, sw.ElapsedMilliseconds);
+                }
+
+                if (attempt1.Status == CaptureAttemptStatus.OpenFailed)
+                {
+                    AppLogger.Warn(
+                        $"[SmartLock] 回退 ExclusiveControl 打开摄像头失败 (设备={attempt1.DeviceName}, 硬件缺失={attempt1.HardwareMissing}, 原因={attempt1.ErrorMessage})");
+                    sw.Stop();
+                    return BuildOpenFailedOutput(attempt1, useOnnxOwnerVerify, sw.ElapsedMilliseconds);
+                }
+
+                // 若第 1 轮回退 ExclusiveControl 后成功拿到帧，说明先前的注册表记录属于陈旧未出流状态，缓存其 Start 时间戳避免后续重复等待 900ms
+                if (attempt1.CapturedViaFrameReader &&
+                    !string.IsNullOrEmpty(attempt0.ProactiveSharedAppKey) &&
+                    attempt0.ProactiveSharedStartTime > 0)
+                {
+                    MarkWebcamEntryAsStale(attempt0.ProactiveSharedAppKey, attempt0.ProactiveSharedStartTime);
+                }
+
+                finalAttempt = attempt1;
+            }
+
+            sw.Stop();
+
+            if (finalAttempt.Status is CaptureAttemptStatus.NoFrame or CaptureAttemptStatus.InsufficientFrames)
+            {
+                bool knownExternalOccupancy = finalAttempt.IsSharedReadOnly &&
+                                              !string.IsNullOrEmpty(finalAttempt.ProactiveSharedAppKey);
+                string occupancyNote = knownExternalOccupancy
+                    ? $"摄像头正被其他应用 ({Path.GetFileName(finalAttempt.ProactiveSharedAppKey)}) 使用，"
+                    : string.Empty;
+                AppLogger.Warn(
+                    $"[SmartLock] 摄像头有效帧不足 (设备={finalAttempt.DeviceName}, 模式={(finalAttempt.IsSharedReadOnly ? "SharedReadOnly" : "ExclusiveControl")}, " +
+                    $"首帧={finalAttempt.CapturedViaFrameReader}, 有效帧={finalAttempt.AnalyzedDistinctFrames}, Reader={finalAttempt.FrameReaderStartStatus}, " +
+                    $"格式={finalAttempt.VideoFormatDescription}, 确认外部占用={knownExternalOccupancy})");
+                return new RawCaptureOutput
+                {
+                    Result = new FaceDetectionResult
+                    {
+                        IsSuccess = false,
+                        IsCameraBusy = knownExternalOccupancy,
+                        UsedOwnerVerification = useOnnxOwnerVerify,
+                        ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                        DeviceName = finalAttempt.DeviceName,
+                        Message = finalAttempt.AnalyzedDistinctFrames == 0
+                            ? $"{occupancyNote}摄像头未输出有效视频帧。"
+                            : $"{occupancyNote}摄像头有效视频帧不足（仅 {finalAttempt.AnalyzedDistinctFrames} 帧），本次无法安全判定。"
+                    }
+                };
+            }
+
             // 检测摄像头是否被物理隐私挡板关闭 / 胶带遮挡 / 输出纯黑死帧
-            if (detectedBoxes.Count == 0 && avgLuminance >= 0 && avgLuminance <= 4 && luminanceSpread >= 0 && luminanceSpread <= 6)
+            if (finalAttempt.DetectedBoxes.Count == 0 &&
+                finalAttempt.AverageLuminance >= 0 &&
+                finalAttempt.AverageLuminance <= 4 &&
+                finalAttempt.LuminanceSpread >= 0 &&
+                finalAttempt.LuminanceSpread <= 6)
             {
                 byte[]? obstructedPreview = includePreviewImage
-                    ? (useOnnxOwnerVerify ? lastBgraPixels : previewPixels)
+                    ? (useOnnxOwnerVerify ? finalAttempt.LastBgraPixels : finalAttempt.PreviewPixels)
                     : null;
                 return new RawCaptureOutput
                 {
@@ -1148,75 +1390,79 @@ public static class CameraFaceDetectionService
                         IsSuccess = false,
                         IsCameraObstructed = true,
                         UsedOwnerVerification = useOnnxOwnerVerify,
-                        ImageWidth = imgWidth,
-                        ImageHeight = imgHeight,
-                        AverageLuminance = avgLuminance,
+                        ImageWidth = finalAttempt.ImageWidth,
+                        ImageHeight = finalAttempt.ImageHeight,
+                        AverageLuminance = finalAttempt.AverageLuminance,
                         ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                        DeviceName = deviceName,
-                        Message = $"摄像头画面为纯黑/全遮挡（亮度 {avgLuminance}/255，可能关闭了物理隐私挡板），已跳过本次锁屏判定。"
+                        DeviceName = finalAttempt.DeviceName,
+                        Message = $"摄像头画面为纯黑/全遮挡（亮度 {finalAttempt.AverageLuminance}/255，可能关闭了物理隐私挡板），已跳过本次锁屏判定。"
                     }
                 };
             }
 
-            string lowLightHint = (detectedBoxes.Count == 0 && avgLuminance >= 0 && avgLuminance < 32)
-                ? $" · 环境偏暗(亮度 {avgLuminance}/255)"
+            string lowLightHint = (finalAttempt.DetectedBoxes.Count == 0 && finalAttempt.AverageLuminance >= 0 && finalAttempt.AverageLuminance < 32)
+                ? $" · 环境偏暗(亮度 {finalAttempt.AverageLuminance}/255)"
                 : string.Empty;
 
-            string farFaceHint = farBoxes.Count > 0
-                ? $" · 已忽略 {farBoxes.Count} 张远景背景人脸"
+            string farFaceHint = finalAttempt.FarBoxes.Count > 0
+                ? $" · 已忽略 {finalAttempt.FarBoxes.Count} 张远景背景人脸"
                 : string.Empty;
 
             string msg;
             if (useOnnxOwnerVerify && FaceOwnerRecognitionService.EnrolledSampleCount > 0)
             {
-                if (isOwnerMatched)
+                if (finalAttempt.IsOwnerMatched)
                 {
-                    msg = $"确认为原主人 (相似度 {bestOwnerSimilarity:F2} ≥ {ownerSimilarityThreshold:F2}，第 {analyzedDistinctFrames} 帧检出，推理 {totalInferenceMs}ms，总耗时 {sw.ElapsedMilliseconds}ms{farFaceHint})";
+                    msg = $"确认为原主人 (相似度 {finalAttempt.BestOwnerSimilarity:F2} ≥ {ownerSimilarityThreshold:F2}，第 {finalAttempt.AnalyzedDistinctFrames} 帧检出，推理 {finalAttempt.TotalInferenceMs}ms，总耗时 {sw.ElapsedMilliseconds}ms{farFaceHint})";
                 }
-                else if (isStrangerDetected)
+                else if (finalAttempt.IsStrangerDetected)
                 {
-                    msg = $"检测到非主人人脸 (最高相似度 {bestOwnerSimilarity:F2} < {ownerSimilarityThreshold:F2}，已确认 {analyzedDistinctFrames} 帧，总耗时 {sw.ElapsedMilliseconds}ms{farFaceHint})";
+                    msg = $"检测到非主人人脸 (最高相似度 {finalAttempt.BestOwnerSimilarity:F2} < {ownerSimilarityThreshold:F2}，已确认 {finalAttempt.AnalyzedDistinctFrames} 帧，总耗时 {sw.ElapsedMilliseconds}ms{farFaceHint})";
                 }
                 else
                 {
-                    msg = $"屏幕前未检测到人脸 (离席，已确认 {analyzedDistinctFrames} 帧{farFaceHint}{lowLightHint}，总耗时 {sw.ElapsedMilliseconds}ms)";
+                    msg = $"屏幕前未检测到人脸 (离席，已确认 {finalAttempt.AnalyzedDistinctFrames} 帧{farFaceHint}{lowLightHint}，总耗时 {sw.ElapsedMilliseconds}ms)";
                 }
             }
             else
             {
-                msg = detectedBoxes.Count > 0
-                    ? $"检测到 {detectedBoxes.Count} 张在岗人脸 (第 {analyzedDistinctFrames} 帧检出{farFaceHint}，耗时 {sw.ElapsedMilliseconds}ms)"
-                    : $"屏幕前未检测到人脸 (离席，已确认 {analyzedDistinctFrames} 帧{farFaceHint}{lowLightHint}，耗时 {sw.ElapsedMilliseconds}ms)";
+                msg = finalAttempt.DetectedBoxes.Count > 0
+                    ? $"检测到 {finalAttempt.DetectedBoxes.Count} 张在岗人脸 (第 {finalAttempt.AnalyzedDistinctFrames} 帧检出{farFaceHint}，耗时 {sw.ElapsedMilliseconds}ms)"
+                    : $"屏幕前未检测到人脸 (离席，已确认 {finalAttempt.AnalyzedDistinctFrames} 帧{farFaceHint}{lowLightHint}，耗时 {sw.ElapsedMilliseconds}ms)";
             }
 
-            int resultWidth = (useOnnxOwnerVerify && bestFrameWidth > 0) ? bestFrameWidth : imgWidth;
-            int resultHeight = (useOnnxOwnerVerify && bestFrameHeight > 0) ? bestFrameHeight : imgHeight;
+            int resultWidth = (useOnnxOwnerVerify && finalAttempt.BestFrameWidth > 0)
+                ? finalAttempt.BestFrameWidth
+                : finalAttempt.ImageWidth;
+            int resultHeight = (useOnnxOwnerVerify && finalAttempt.BestFrameHeight > 0)
+                ? finalAttempt.BestFrameHeight
+                : finalAttempt.ImageHeight;
 
             return new RawCaptureOutput
             {
-                PreviewBgraPixels = previewPixels,
+                PreviewBgraPixels = finalAttempt.PreviewPixels,
                 Result = new FaceDetectionResult
                 {
                     IsSuccess = true,
-                    FaceCount = detectedBoxes.Count,
-                    IgnoredFarFaceCount = farBoxes.Count,
-                    FaceBoxes = detectedBoxes,
-                    FarFaceBoxes = farBoxes,
-                    VerifiedFaces = bestVerifiedFaces,
+                    FaceCount = finalAttempt.DetectedBoxes.Count,
+                    IgnoredFarFaceCount = finalAttempt.FarBoxes.Count,
+                    FaceBoxes = finalAttempt.DetectedBoxes.ToList(),
+                    FarFaceBoxes = finalAttempt.FarBoxes.ToList(),
+                    VerifiedFaces = finalAttempt.BestVerifiedFaces.ToList(),
                     UsedOwnerVerification = useOnnxOwnerVerify,
-                    IsOwnerMatched = isOwnerMatched,
-                    IsStrangerDetected = isStrangerDetected,
-                    BestOwnerSimilarity = bestOwnerSimilarity,
-                    MatchedSampleLabel = matchedSampleLabel,
-                    InferenceMilliseconds = totalInferenceMs,
+                    IsOwnerMatched = finalAttempt.IsOwnerMatched,
+                    IsStrangerDetected = finalAttempt.IsStrangerDetected,
+                    BestOwnerSimilarity = finalAttempt.BestOwnerSimilarity,
+                    MatchedSampleLabel = finalAttempt.MatchedSampleLabel,
+                    InferenceMilliseconds = finalAttempt.TotalInferenceMs,
                     ImageWidth = resultWidth,
                     ImageHeight = resultHeight,
-                    AverageLuminance = avgLuminance,
+                    AverageLuminance = finalAttempt.AverageLuminance,
                     ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                    DeviceName = deviceName,
+                    DeviceName = finalAttempt.DeviceName,
                     Message = msg,
-                    StrangerEvidence = (captureStrangerEvidence && isStrangerDetected && !isOwnerMatched)
-                        ? latestStrangerEvidence
+                    StrangerEvidence = (captureStrangerEvidence && finalAttempt.IsStrangerDetected && !finalAttempt.IsOwnerMatched)
+                        ? finalAttempt.LatestStrangerEvidence
                         : null
                 }
             };
@@ -1257,11 +1503,7 @@ public static class CameraFaceDetectionService
         catch (Exception ex)
         {
             sw.Stop();
-            AppLogger.Warn(
-                $"[SmartLock] 摄像头抽帧或人脸检测异常 (HRESULT=0x{ex.HResult:X8}, 设备={deviceName}, " +
-                $"模式={(isSharedReadOnly ? "SharedReadOnly" : "ExclusiveControl")}, 首帧={capturedViaFrameReader}, " +
-                $"有效帧={analyzedDistinctFrames}, Reader={frameReaderStartStatus}, 格式={videoFormatDescription})",
-                ex);
+            AppLogger.Warn($"[SmartLock] 摄像头初始化或检测异常 (HRESULT=0x{ex.HResult:X8})", ex);
             return new RawCaptureOutput
             {
                 Result = new FaceDetectionResult
@@ -1275,12 +1517,6 @@ public static class CameraFaceDetectionService
         }
         finally
         {
-            lastDetectGrayBitmap?.Dispose();
-            lastCapturedBgra?.Dispose();
-            if (mediaCapture != null)
-            {
-                try { mediaCapture.Dispose(); } catch { }
-            }
             _cameraLock.Release();
         }
     }
@@ -1377,26 +1613,35 @@ public static class CameraFaceDetectionService
                 {
                     throw;
                 }
-                catch when (forceExclusive && !string.IsNullOrEmpty(proactiveSharedAppKey))
+                catch (Exception ex) when (forceExclusive)
                 {
+                    AppLogger.Warn($"[SmartLock] 倒计时连续核验回退 ExclusiveControl 失败 (HRESULT=0x{ex.HResult:X8}, 设备={deviceName})");
                     return new CountdownMonitorResult
                     {
                         CameraStreamUnavailable = true,
-                        Message = $"摄像头正被其他应用 ({Path.GetFileName(proactiveSharedAppKey)}) 独占占用。"
+                        Message = !string.IsNullOrEmpty(proactiveSharedAppKey)
+                            ? $"摄像头正被其他应用 ({Path.GetFileName(proactiveSharedAppKey)}) 独占占用。"
+                            : (IsLikelySharingConflictException(ex)
+                                ? "摄像头正被其他应用独占占用。"
+                                : $"倒计时回退独占模式失败: {ex.Message}")
                     };
                 }
 
                 if (!openRes.initOk || openRes.captureObj == null)
                 {
-                    if (openAttempt == 0)
+                    string initError = string.IsNullOrWhiteSpace(openRes.initError)
+                        ? "打开摄像头失败。"
+                        : openRes.initError;
+                    if (openAttempt > 0)
                     {
-                        return new CountdownMonitorResult
-                        {
-                            CameraStreamUnavailable = true,
-                            Message = openRes.initError
-                        };
+                        AppLogger.Warn(
+                            $"[SmartLock] 倒计时连续核验回退 ExclusiveControl 打开摄像头失败 (设备={deviceName}, 原因={initError})");
                     }
-                    break;
+                    return new CountdownMonitorResult
+                    {
+                        CameraStreamUnavailable = true,
+                        Message = initError
+                    };
                 }
 
                 if (frameReader != null)
@@ -1479,10 +1724,18 @@ public static class CameraFaceDetectionService
                     startStatus = await frameReader.StartAsync().AsTask(token).ConfigureAwait(false);
                 }
 
+                const int MinRemainingMsForExclusiveFallback = 1200;
                 if (startStatus != MediaFrameReaderStartStatus.Success)
                 {
-                    if (openAttempt == 0 && openRes.proactiveSharedReadOnly)
+                    if (openAttempt == 0 &&
+                        isSharedReadOnly &&
+                        (deadlineUtc - DateTime.UtcNow).TotalMilliseconds > MinRemainingMsForExclusiveFallback)
                     {
+                        AppLogger.Info($"[SmartLock] 倒计时连续核验 SharedReadOnly 启动读取器失败 ({startStatus})，释放会话并回退 ExclusiveControl 重试");
+                        try { frameReader.Dispose(); } catch { }
+                        frameReader = null;
+                        try { mediaCapture.Dispose(); } catch { }
+                        mediaCapture = null;
                         continue;
                     }
                     return new CountdownMonitorResult
@@ -1492,8 +1745,18 @@ public static class CameraFaceDetectionService
                     };
                 }
 
-                // 等待首帧到达（若主动共享流在 900ms 内无帧，则按既有策略回退独占模式）
-                long firstFrameTimeout = openRes.proactiveSharedReadOnly ? SharedReadOnlyFirstFrameTimeoutMs : FirstFrameTimeoutMs;
+                // 等待首帧到达（主动共享或非 CPU 友好格式如 MJPG 收紧至 900ms；普通 CPU 友好格式保留默认 2500ms）
+                long firstFrameTimeout = FirstFrameTimeoutMs;
+                if (isSharedReadOnly && openAttempt == 0)
+                {
+                    bool isNonCpuFriendly = colorSource.CurrentFormat != null &&
+                                            !IsCpuFriendlySubtype(colorSource.CurrentFormat.Subtype);
+                    if (openRes.proactiveSharedReadOnly || isNonCpuFriendly)
+                    {
+                        firstFrameTimeout = SharedReadOnlyFirstFrameTimeoutMs;
+                    }
+                }
+
                 var firstFrameWatch = Stopwatch.StartNew();
                 bool gotFirstFrame = false;
 
@@ -1509,10 +1772,26 @@ public static class CameraFaceDetectionService
                     await Task.Delay(25, token).ConfigureAwait(false);
                 }
 
-                if (!gotFirstFrame && openRes.proactiveSharedReadOnly && openAttempt == 0)
+                if (!gotFirstFrame &&
+                    isSharedReadOnly &&
+                    openAttempt == 0 &&
+                    (deadlineUtc - DateTime.UtcNow).TotalMilliseconds > MinRemainingMsForExclusiveFallback)
                 {
-                    AppLogger.Debug("[SmartLock] 倒计时连续核验共享流无帧，自动回退独占模式");
-                    continue;
+                    string fmtName = colorSource.CurrentFormat?.Subtype ?? "Unknown";
+                    AppLogger.Info(openRes.proactiveSharedReadOnly
+                        ? $"[SmartLock] 倒计时连续核验主动共享流无帧 (格式={fmtName})，释放会话并回退 ExclusiveControl 重试"
+                        : $"[SmartLock] 倒计时连续核验 SharedReadOnly 未收到首帧 (格式={fmtName})，释放会话并回退 ExclusiveControl 重试");
+                    int stopWaitMs = Math.Clamp((int)((deadlineUtc - DateTime.UtcNow).TotalMilliseconds / 4), 150, 500);
+                    try { await frameReader.StopAsync().AsTask().WaitAsync(TimeSpan.FromMilliseconds(stopWaitMs)).ConfigureAwait(false); } catch { }
+                    try { frameReader.Dispose(); } catch { }
+                    frameReader = null;
+                    try { mediaCapture.Dispose(); } catch { }
+                    mediaCapture = null;
+                    if ((deadlineUtc - DateTime.UtcNow).TotalMilliseconds > MinRemainingMsForExclusiveFallback)
+                    {
+                        continue;
+                    }
+                    break;
                 }
 
                 if (gotFirstFrame)
@@ -3355,6 +3634,13 @@ public static class CameraFaceDetectionService
         subtype == MediaEncodingSubtypes.Nv12 ||
         subtype == MediaEncodingSubtypes.Yuy2 ||
         subtype == MediaEncodingSubtypes.Bgra8;
+
+    private static bool IsLikelySharingConflictException(Exception ex)
+    {
+        // 0x80070020: ERROR_SHARING_VIOLATION
+        // 0xC00D3E86: MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED
+        return ex.HResult is unchecked((int)0x80070020) or unchecked((int)0xC00D3E86);
+    }
 
     private static MediaFrameFormat? SelectPreferredFormat(IReadOnlyList<MediaFrameFormat> formats)
     {

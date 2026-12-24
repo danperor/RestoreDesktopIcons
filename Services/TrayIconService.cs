@@ -34,7 +34,8 @@ public static class TrayIconService
 
         _contextMenu = new ContextMenuStrip
         {
-            Font = new Font("Microsoft YaHei UI", 9f)
+            Font = new Font("Microsoft YaHei UI", 9f),
+            ShowItemToolTips = true
         };
 
         var showMainItem = new ToolStripMenuItem("🪟 显示主界面", null, (_, _) => ShowMainWindow())
@@ -351,6 +352,8 @@ public static class TrayIconService
             _cursorShakeItem.Checked = CursorShakeLocateCoordinator.IsEnabled;
 
         bool isSmartLockPaused = SmartLockService.ProtectionState == SmartLockProtectionState.Paused;
+        string? smartLockDegradedReason = SmartLockService.DegradedReason;
+        bool isSmartLockDegraded = !isSmartLockPaused && !string.IsNullOrWhiteSpace(smartLockDegradedReason);
         TimeSpan pauseRemaining = SmartLockService.PauseRemaining ?? TimeSpan.Zero;
         string pauseRemainingText = $"{(int)pauseRemaining.TotalHours:00}:{pauseRemaining.Minutes:00}:{pauseRemaining.Seconds:00}";
         DateTime pauseResumeAt = SmartLockService.PauseUntilUtc?.ToLocalTime() ?? DateTime.Now.Add(pauseRemaining);
@@ -358,12 +361,17 @@ public static class TrayIconService
 
         if (_smartLockItem != null)
         {
-            _smartLockItem.Name = isSmartLockPaused
+            _smartLockItem.Name = isSmartLockPaused || isSmartLockDegraded
                 ? ModernTrayMenuRenderer.StatusPausedItemName
                 : ModernTrayMenuRenderer.StatusGuardingItemName;
             _smartLockItem.Text = isSmartLockPaused
                 ? $"🛡 离席自动锁屏：已暂停（剩余 {pauseRemainingText} · {pauseResumeAtLocal} 恢复）"
-                : "🛡 离席自动锁屏：守护中";
+                : (isSmartLockDegraded
+                    ? "⚠ 离席自动锁屏：保护退化（摄像头异常，下次成功恢复）"
+                    : "🛡 离席自动锁屏：守护中");
+            _smartLockItem.ToolTipText = isSmartLockDegraded
+                ? (smartLockDegradedReason ?? string.Empty)
+                : string.Empty;
         }
 
         if (_smartLockPauseMenu != null)
@@ -468,9 +476,11 @@ public static class TrayIconService
 
             string lockDesc = isSmartLockPaused
                 ? $"离席暂停 {pauseRemainingText}"
-                : (SmartLockService.IsOwnerVerificationActive
-                    ? $"认主锁屏: 开({SmartLockService.InputAlertIdleSeconds}s/{SmartLockService.IdleThresholdSeconds}s)"
-                    : $"离席锁屏: 开({SmartLockService.IdleThresholdSeconds}s)");
+                : (isSmartLockDegraded
+                    ? "离席锁屏: 保护退化"
+                    : (SmartLockService.IsOwnerVerificationActive
+                        ? $"认主锁屏: 开({SmartLockService.InputAlertIdleSeconds}s/{SmartLockService.IdleThresholdSeconds}s)"
+                        : $"离席锁屏: 开({SmartLockService.IdleThresholdSeconds}s)"));
 
             string tooltip = isSmartLockPaused
                 ? $"桌面图标守护程序\n{hideDesc}\n{lockDesc}\n恢复 {pauseResumeAt:MM-dd HH:mm}"

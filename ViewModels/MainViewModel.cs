@@ -272,6 +272,11 @@ public class MainViewModel : ViewModelBase
                 return $"已暂停 {(int)remaining.TotalHours:00}:{remaining.Minutes:00}:{remaining.Seconds:00} · 到期自动恢复";
             }
 
+            if (!string.IsNullOrWhiteSpace(SmartLockService.DegradedReason))
+            {
+                return "⚠ 保护退化 · 摄像头异常";
+            }
+
             int sec = SmartLockService.IdleThresholdSeconds;
             string idleText = sec >= 60 && sec % 60 == 0 ? $"{sec / 60}分钟" : $"{sec}秒";
             if (SmartLockService.IsOwnerVerificationActive)

@@ -44,6 +44,7 @@ public partial class SmartLockConfigWindow : Window
     private static readonly SolidColorBrush BadgeOkBg = CreateFrozenBrush(220, 252, 231);
     private static readonly SolidColorBrush BadgeOkDot = CreateFrozenBrush(34, 197, 94);
     private static readonly SolidColorBrush BadgeOkFg = CreateFrozenBrush(21, 128, 61);
+    private static readonly SolidColorBrush ProtectionNormalFg = CreateFrozenBrush(29, 78, 216);
 
     private static readonly SolidColorBrush ChipActiveBg = CreateFrozenBrush(219, 234, 254);
     private static readonly SolidColorBrush ChipActiveBorder = CreateFrozenBrush(37, 99, 235);
@@ -215,17 +216,35 @@ public partial class SmartLockConfigWindow : Window
     private void SyncProtectionStateControls()
     {
         bool isPaused = SmartLockService.ProtectionState == SmartLockProtectionState.Paused;
+        string? degradedReason = SmartLockService.DegradedReason;
+        bool isDegraded = !isPaused && !string.IsNullOrWhiteSpace(degradedReason);
+
         TimeSpan pauseRemaining = SmartLockService.PauseRemaining ?? TimeSpan.Zero;
         string remainingText = $"{(int)pauseRemaining.TotalHours:00}:{pauseRemaining.Minutes:00}:{pauseRemaining.Seconds:00}";
         string resumeAtLocal = SmartLockService.PauseUntilUtc.HasValue
             ? SmartLockService.PauseUntilUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
             : DateTime.Now.Add(pauseRemaining).ToString("yyyy-MM-dd HH:mm:ss");
-        string stateText = isPaused
-            ? $"⏸ 限时暂停：剩余 {remainingText} · {resumeAtLocal} 恢复"
-            : "🔒 离席自动锁屏：守护中";
 
-        TxtProtectionState.Text = stateText;
-        TxtProtectionState.ToolTip = isPaused ? stateText : null;
+        if (isPaused)
+        {
+            string stateText = $"⏸ 限时暂停：剩余 {remainingText} · {resumeAtLocal} 恢复";
+            TxtProtectionState.Text = stateText;
+            TxtProtectionState.Foreground = BadgeWarnFg;
+            TxtProtectionState.ToolTip = stateText;
+        }
+        else if (isDegraded)
+        {
+            TxtProtectionState.Text = "⚠️ 离席自动锁屏：保护退化";
+            TxtProtectionState.Foreground = BadgeWarnFg;
+            TxtProtectionState.ToolTip = $"{degradedReason}\n（将在下次摄像头成功检测后自动恢复为正常守护）";
+        }
+        else
+        {
+            TxtProtectionState.Text = "🔒 离席自动锁屏：守护中";
+            TxtProtectionState.Foreground = ProtectionNormalFg;
+            TxtProtectionState.ToolTip = null;
+        }
+
         BtnPauseProtection.IsEnabled = !isPaused;
         BtnResumeProtection.IsEnabled = isPaused;
     }
@@ -957,22 +976,41 @@ public partial class SmartLockConfigWindow : Window
     private void RefreshLiveStatusOnly()
     {
         SyncProtectionStateControls();
-        TxtLiveStatus.Text = SmartLockService.LiveStatusText;
 
-        if (SmartLockService.ProtectionState == SmartLockProtectionState.Paused)
+        bool isPaused = SmartLockService.ProtectionState == SmartLockProtectionState.Paused;
+        string? degradedReason = SmartLockService.DegradedReason;
+        bool isDegraded = !isPaused && !string.IsNullOrWhiteSpace(degradedReason);
+
+        if (isPaused)
         {
+            TxtLiveStatus.Text = SmartLockService.LiveStatusText;
+            TxtLiveStatus.ToolTip = null;
             StatusBadgeBorder.Background = BadgeWarnBg;
             StatusDot.Fill = BadgeWarnDot;
             TxtLiveStatus.Foreground = BadgeWarnFg;
         }
         else if (SmartLockService.IsCountingDown)
         {
+            TxtLiveStatus.Text = SmartLockService.LiveStatusText;
+            TxtLiveStatus.ToolTip = isDegraded
+                ? $"{degradedReason}\n{SmartLockService.LiveStatusText}"
+                : null;
+            StatusBadgeBorder.Background = BadgeWarnBg;
+            StatusDot.Fill = BadgeWarnDot;
+            TxtLiveStatus.Foreground = BadgeWarnFg;
+        }
+        else if (isDegraded)
+        {
+            TxtLiveStatus.Text = "保护退化 · 待下次检测恢复";
+            TxtLiveStatus.ToolTip = $"{degradedReason}\n{SmartLockService.LiveStatusText}";
             StatusBadgeBorder.Background = BadgeWarnBg;
             StatusDot.Fill = BadgeWarnDot;
             TxtLiveStatus.Foreground = BadgeWarnFg;
         }
         else
         {
+            TxtLiveStatus.Text = SmartLockService.LiveStatusText;
+            TxtLiveStatus.ToolTip = null;
             StatusBadgeBorder.Background = BadgeOkBg;
             StatusDot.Fill = BadgeOkDot;
             TxtLiveStatus.Foreground = BadgeOkFg;
@@ -1855,6 +1893,8 @@ public partial class SmartLockConfigWindow : Window
                 ownerSimilarityThreshold: SmartLockService.OwnerSimilarityThreshold);
 
             if (_isClosed || result.IsCanceled) return;
+
+            SmartLockService.NotifyManualCameraCheckResult(result);
 
             if (result.AnnotatedPreview != null)
             {
