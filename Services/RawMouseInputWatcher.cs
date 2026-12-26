@@ -2,19 +2,22 @@ using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using Windows.Win32;
 using Windows.Win32.Foundation;
+using Windows.Win32.Graphics.Gdi;
+using Windows.Win32.UI.HiDpi;
 using Windows.Win32.UI.Input;
+using DrawPoint = System.Drawing.Point;
 
 namespace RestoreDesktopIcons.Services;
 
 /// <summary>
 /// 基于 Win32 Raw Input（RIDEV_INPUTSINK）的高性能只读鼠标位移监听服务：
-/// - 绝不使用 WH_MOUSE_LL 低级鼠标钩子，不阻塞鼠标消息链，1000Hz 回报率鼠标 0 卡顿；
-/// - 复用独立隐藏消息窗口（HWND_MESSAGE）接收 WM_INPUT；
-/// - WM_INPUT 热路径使用栈上缓冲解析，做到 0 托管堆分配；
+/// - 运行在独立高优先级后台 STA 消息线程（HWND_MESSAGE），彻底与主 WPF UI 线程解耦，UI 卡顿时零积压抵消；
+/// - 使用高精度 Stopwatch 单调毫秒时钟与在线 DPI 增益校准器，适配 400~8000 DPI 鼠标、加速曲线与触控板；
 /// - 严格过滤 MOUSE_MOVE_ABSOLUTE 绝对坐标帧，防止远程桌面/触摸屏/数位板误触发；
-/// - Stop() 立即调用 RIDEV_REMOVE 注销设备并释放 HwndSource，关闭态 0 开销。
+/// - Stop() 立即注销设备并关闭消息线程，关闭态 0 开销。
 /// </summary>
 [SupportedOSPlatform("windows6.0.6000")]
 public sealed unsafe class RawMouseInputWatcher : IDisposable
@@ -28,14 +31,27 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
     internal const ushort RiMouseRightButtonDown = 0x0004;
     internal const ushort RiMouseMiddleButtonDown = 0x0010;
     private const ushort ButtonDownMask = RiMouseLeftButtonDown | RiMouseRightButtonDown | RiMouseMiddleButtonDown;
+    private const long CalibrationIntervalMs = 40;
+    private const long DpiCacheTtlMs = 2000;
 
+    private readonly object _lifecycleLock = new();
+    private readonly CursorDeltaCalibrator _calibrator = new();
+
+    private Thread? _workerThread;
+    private Dispatcher? _workerDispatcher;
     private HwndSource? _messageHost;
-    private bool _isRegistered;
+    private volatile bool _isRegistered;
+    private volatile bool _resetCalibratorPending;
     private Action<long, int, int>? _onMove;
     private Action<long>? _onButtonDown;
+    private long _lastCalibrationSampleMs = long.MinValue;
+    private long _lastDpiRefreshMs = long.MinValue;
+    private HMONITOR _cachedMonitor;
+    private double _cachedDpiScaleX = 1.0;
+    private double _cachedDpiScaleY = 1.0;
     private bool _disposed;
 
-    public bool IsRunning => _isRegistered && _messageHost != null && !_messageHost.IsDisposed;
+    public bool IsRunning => _isRegistered && _workerThread is { IsAlive: true };
 
     /// <summary>
     /// 纯解析过滤函数（供单元测试 C08 直接校验绝对坐标帧过滤与按键标志识别）。
@@ -69,69 +85,160 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
 
     public bool Start(Action<long, int, int> onMove, Action<long> onButtonDown)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        _onMove = onMove;
-        _onButtonDown = onButtonDown;
-
-        if (IsRunning)
-            return true;
-
-        try
+        lock (_lifecycleLock)
         {
-            EnsureMessageHost();
-            if (_messageHost == null || _messageHost.Handle == IntPtr.Zero)
-            {
-                AppLogger.Warn("[CursorShake] 初始化 Raw Input 隐藏消息窗口失败");
-                return false;
-            }
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
-            var rid = new RAWINPUTDEVICE
+            _onMove = onMove;
+            _onButtonDown = onButtonDown;
+
+            if (IsRunning)
+                return true;
+
+            var readyEvent = new ManualResetEventSlim(false);
+            bool startedOk = false;
+
+            var thread = new Thread(() =>
             {
-                usUsagePage = HidUsagePageGeneric,
-                usUsage = HidUsageGenericMouse,
-                dwFlags = RAWINPUTDEVICE_FLAGS.RIDEV_INPUTSINK,
-                hwndTarget = new HWND(_messageHost.Handle)
+                bool registeredOnThisThread = false;
+                try
+                {
+                    _workerDispatcher = Dispatcher.CurrentDispatcher;
+                    EnsureMessageHost();
+                    if (_messageHost == null || _messageHost.Handle == IntPtr.Zero)
+                    {
+                        AppLogger.Warn("[CursorShake] 初始化 Raw Input 隐藏消息窗口失败");
+                        return;
+                    }
+
+                    var rid = new RAWINPUTDEVICE
+                    {
+                        usUsagePage = HidUsagePageGeneric,
+                        usUsage = HidUsageGenericMouse,
+                        dwFlags = RAWINPUTDEVICE_FLAGS.RIDEV_INPUTSINK,
+                        hwndTarget = new HWND(_messageHost.Handle)
+                    };
+
+                    bool ok = PInvoke.RegisterRawInputDevices(
+                        new ReadOnlySpan<RAWINPUTDEVICE>(in rid),
+                        (uint)sizeof(RAWINPUTDEVICE));
+
+                    if (!ok)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        AppLogger.Warn($"[CursorShake] RegisterRawInputDevices 注册失败，错误码={err}");
+                        DisposeMessageHost();
+                        return;
+                    }
+
+                    _isRegistered = true;
+                    registeredOnThisThread = true;
+                    _resetCalibratorPending = true;
+                    _lastCalibrationSampleMs = long.MinValue;
+                    startedOk = true;
+                    AppLogger.Info("[CursorShake] Raw Input 鼠标监听已启动 (独立 STA 线程, RIDEV_INPUTSINK, HWND_MESSAGE)");
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("[CursorShake] 启动 Raw Input 鼠标监听异常", ex);
+                    DisposeMessageHost();
+                }
+                finally
+                {
+                    readyEvent.Set();
+                }
+
+                if (!registeredOnThisThread)
+                    return;
+
+                try
+                {
+                    Dispatcher.Run();
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Debug($"[CursorShake] Raw Input 消息循环退出异常: {ex.Message}");
+                }
+                finally
+                {
+                    UnregisterDevice();
+                    DisposeMessageHost();
+                }
+            })
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal,
+                Name = "CursorShakeRawInput_Thread"
             };
 
-            bool ok = PInvoke.RegisterRawInputDevices(
-                new ReadOnlySpan<RAWINPUTDEVICE>(in rid),
-                (uint)sizeof(RAWINPUTDEVICE));
+            thread.SetApartmentState(ApartmentState.STA);
+            _workerThread = thread;
+            thread.Start();
 
-            if (!ok)
+            bool signaled = readyEvent.Wait(1500);
+            if (signaled)
             {
-                int err = Marshal.GetLastWin32Error();
-                AppLogger.Warn($"[CursorShake] RegisterRawInputDevices 注册失败，错误码={err}");
-                DisposeMessageHost();
+                readyEvent.Dispose();
+            }
+            if (!startedOk)
+            {
+                _workerThread = null;
+                _workerDispatcher = null;
+                _isRegistered = false;
                 return false;
             }
 
-            _isRegistered = true;
-            AppLogger.Info("[CursorShake] Raw Input 鼠标监听已启动 (RIDEV_INPUTSINK, HWND_MESSAGE)");
             return true;
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("[CursorShake] 启动 Raw Input 鼠标监听异常", ex);
-            DisposeMessageHost();
-            return false;
         }
     }
 
     public void Stop()
     {
-        UnregisterDevice();
-        DisposeMessageHost();
-        _onMove = null;
-        _onButtonDown = null;
+        Thread? threadToJoin;
+        lock (_lifecycleLock)
+        {
+            _onMove = null;
+            _onButtonDown = null;
+            _resetCalibratorPending = true;
+
+            Dispatcher? dispatcher = _workerDispatcher;
+            threadToJoin = _workerThread;
+            _workerDispatcher = null;
+            _workerThread = null;
+            _isRegistered = false;
+
+            if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+            {
+                try
+                {
+                    dispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Debug($"[CursorShake] 关闭 Raw Input 消息泵异常: {ex.Message}");
+                }
+            }
+        }
+
+        if (threadToJoin != null && threadToJoin != Thread.CurrentThread && threadToJoin.IsAlive)
+        {
+            try
+            {
+                threadToJoin.Join(500);
+            }
+            catch { }
+        }
     }
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
+        lock (_lifecycleLock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+        }
 
-        _disposed = true;
         Stop();
     }
 
@@ -155,9 +262,6 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
 
     private void UnregisterDevice()
     {
-        if (!_isRegistered)
-            return;
-
         try
         {
             var rid = new RAWINPUTDEVICE
@@ -226,7 +330,6 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
         var hRawInput = new HRAWINPUT(lParam);
         uint headerSize = (uint)sizeof(RAWINPUTHEADER);
 
-        // x64 下标准 RAWINPUT 为 48 字节，栈上 128 字节缓冲覆盖绝大多数报文，实现 1000Hz 热路径零托管堆分配
         const int StackBufferSize = 128;
         byte* stackBuffer = stackalloc byte[StackBufferSize];
         uint cbSize = StackBufferSize;
@@ -247,7 +350,6 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
             return;
         }
 
-        // 仅在极少数超长扩展报文超出栈缓冲时走 ArrayPool 兜底
         uint requiredSize = 0;
         uint probe = PInvoke.GetRawInputData(
             hRawInput,
@@ -299,15 +401,70 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
             return;
         }
 
-        long nowMs = Environment.TickCount64;
+        if (_resetCalibratorPending)
+        {
+            _resetCalibratorPending = false;
+            _calibrator.ResetPendingWindow();
+            _lastCalibrationSampleMs = long.MinValue;
+        }
+
+        long nowMs = CursorShakeClock.GetNowMs();
         if (buttonDown)
         {
+            _calibrator.ResetPendingWindow();
             _onButtonDown?.Invoke(nowMs);
         }
 
         if (dx != 0 || dy != 0)
         {
-            _onMove?.Invoke(nowMs, dx, dy);
+            // 严格顺序：先按当前增益归一化并累加原始位移，再按 40ms 节拍采样屏幕坐标，避免首包错位
+            var (normDx, normDy) = _calibrator.NormalizeRawDelta(dx, dy);
+
+            if (_lastCalibrationSampleMs == long.MinValue || nowMs - _lastCalibrationSampleMs >= CalibrationIntervalMs)
+            {
+                _lastCalibrationSampleMs = nowMs;
+                if (PInvoke.GetCursorPos(out DrawPoint cursorPt))
+                {
+                    var (dpiX, dpiY) = GetCachedMonitorDpiScale(cursorPt, nowMs);
+                    _calibrator.ObserveScreenSample(nowMs, cursorPt.X, cursorPt.Y, dpiX, dpiY);
+                }
+            }
+
+            if (normDx != 0 || normDy != 0)
+            {
+                _onMove?.Invoke(nowMs, normDx, normDy);
+            }
         }
+    }
+
+    private (double ScaleX, double ScaleY) GetCachedMonitorDpiScale(DrawPoint cursorPt, long nowMs)
+    {
+        try
+        {
+            if (OperatingSystem.IsWindowsVersionAtLeast(8, 1))
+            {
+                HMONITOR hMon = PInvoke.MonitorFromPoint(cursorPt, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
+                bool ttlExpired = _lastDpiRefreshMs == long.MinValue || nowMs - _lastDpiRefreshMs >= DpiCacheTtlMs;
+                if (!hMon.IsNull && (hMon != _cachedMonitor || ttlExpired))
+                {
+                    _cachedMonitor = hMon;
+                    _lastDpiRefreshMs = nowMs;
+                    if (PInvoke.GetDpiForMonitor(hMon, MONITOR_DPI_TYPE.MDT_EFFECTIVE_DPI, out uint dpiX, out uint dpiY).Succeeded &&
+                        dpiX > 0 && dpiY > 0)
+                    {
+                        _cachedDpiScaleX = dpiX / 96.0;
+                        _cachedDpiScaleY = dpiY / 96.0;
+                    }
+                    else
+                    {
+                        _cachedDpiScaleX = 1.0;
+                        _cachedDpiScaleY = 1.0;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return (_cachedDpiScaleX, _cachedDpiScaleY);
     }
 }

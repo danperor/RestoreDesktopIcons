@@ -545,6 +545,79 @@ public static class DesktopLayoutProfileManager
     }
 
     /// <summary>
+    /// 检测当前前台全屏应用是否覆盖了指定物理坐标所在显示器：
+    /// 多屏场景下，若副屏全屏看视频而鼠标在主屏办公，绝不误杀主屏的光标晃动定位。
+    /// </summary>
+    public static unsafe bool IsForegroundFullscreenAppAtPoint(int cursorPhysX, int cursorPhysY)
+    {
+        try
+        {
+            HWND fg = PInvoke.GetForegroundWindow();
+            if (fg.IsNull) return false;
+
+            Span<char> clsBuf = stackalloc char[64];
+            int len = PInvoke.GetClassName(fg, clsBuf);
+            if (len > 0)
+            {
+                string cls = new(clsBuf[..len]);
+                if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+                    return false;
+            }
+
+            HMONITOR hFgMon = PInvoke.MonitorFromWindow(fg, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
+            if (hFgMon.IsNull) return false;
+
+            HMONITOR hCursorMon = PInvoke.MonitorFromPoint(
+                new System.Drawing.Point(cursorPhysX, cursorPhysY),
+                MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
+
+            if (!PInvoke.GetWindowRect(fg, out RECT winRect)) return false;
+
+            MONITORINFO mi = new() { cbSize = (uint)sizeof(MONITORINFO) };
+            if (!PInvoke.GetMonitorInfo(hFgMon, &mi)) return false;
+
+            long style = PInvoke.GetWindowLongPtr(fg, WINDOW_LONG_PTR_INDEX.GWL_STYLE);
+            bool isFgFullscreen = IsFullscreenWindowMetrics(
+                style,
+                winRect.left,
+                winRect.top,
+                winRect.right,
+                winRect.bottom,
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right,
+                mi.rcMonitor.bottom);
+
+            return ShouldBlockCursorOnMonitor(isFgFullscreen, (IntPtr)hFgMon.Value, (IntPtr)hCursorMon.Value);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 纯多屏同屏全屏拦截判定（零 Win32 依赖，供多屏避让与单元测试共用）。
+    /// </summary>
+    internal static bool ShouldBlockCursorOnMonitor(
+        bool isForegroundWindowFullscreen,
+        IntPtr foregroundMonitorHandle,
+        IntPtr cursorMonitorHandle)
+    {
+        if (!isForegroundWindowFullscreen)
+            return false;
+
+        if (foregroundMonitorHandle != IntPtr.Zero &&
+            cursorMonitorHandle != IntPtr.Zero &&
+            foregroundMonitorHandle != cursorMonitorHandle)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// 纯窗口样式与矩形全屏判定（零 Win32 依赖，供全屏避让与单元测试共用）：
     /// 带标题栏（WS_CAPTION）或可调边框（WS_THICKFRAME）的最大化窗口属于普通办公窗口而非全屏游戏/全屏视频。
     /// </summary>

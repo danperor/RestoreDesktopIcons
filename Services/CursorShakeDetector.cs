@@ -1,10 +1,22 @@
+using System.Diagnostics;
 using RestoreDesktopIcons.Models;
 
 namespace RestoreDesktopIcons.Services;
 
 /// <summary>
+/// 基于 QPC (Stopwatch) 的高精度单调毫秒时钟：
+/// 彻底消除 Windows Environment.TickCount64 约 15.6ms 粗粒度阶梯造成的合桶抵消与高刷屏动画掉帧。
+/// </summary>
+public static class CursorShakeClock
+{
+    private static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
+
+    public static long GetNowMs() => (long)(Stopwatch.GetTimestamp() * TicksToMs);
+}
+
+/// <summary>
 /// 晃动判定参数配置：
-/// 三档均遵循人手自然舒适的 83~90ms/段 晃动节奏，通过折返次数、单段幅度、真实往返振荡距离与最低速度严格单调区分灵敏度。
+/// 三档均适配人手真实连续正弦晃动节奏（约 85~120ms/段），所有门槛严格满足 High < Normal < Low 单调区分。
 /// </summary>
 public readonly record struct CursorShakeParameters(
     int WindowMs,
@@ -17,37 +29,35 @@ public readonly record struct CursorShakeParameters(
 {
     public static CursorShakeParameters ForSensitivity(CursorShakeSensitivity sensitivity) => sensitivity switch
     {
-        // 高灵敏：3 次折返（4 段，~90ms/段），轻快一晃即出；
-        // 收紧窗口至 360ms + 135ms 停顿断链 + 往返振荡距离与速度门控，防止日常慢速办公与平移后微调误触
+        // 高灵敏：3 次折返（4 段），520ms 窗兼容真实连续采样，140ms 停顿断链防慢速分段办公误触
         CursorShakeSensitivity.High => new CursorShakeParameters(
-            WindowMs: 360,
+            WindowMs: 520,
             RequiredReversals: 3,
-            MinSegmentDistance: 36,
-            MinOscillationDistance: 300,
-            MinTotalDistance: 320,
+            MinSegmentDistance: 32,
+            MinOscillationDistance: 260,
+            MinTotalDistance: 280,
             MinOscillationSpeed: 950,
-            MaxGapMs: 135),
+            MaxGapMs: 140),
 
-        // 低灵敏：5 次折返（6 段，~83ms/段），时间窗 500ms 符合人手自然大幅甩动，不再要求极限 8Hz 手速；
-        // 通过更大的单段幅度、往返振荡距离与速度门槛实现强防误触
+        // 低灵敏：5 次折返（6 段），760ms 窗符合自然大幅甩动，高幅度与速度门槛强防误触
         CursorShakeSensitivity.Low => new CursorShakeParameters(
-            WindowMs: 500,
+            WindowMs: 760,
             RequiredReversals: 5,
-            MinSegmentDistance: 54,
-            MinOscillationDistance: 560,
-            MinTotalDistance: 620,
-            MinOscillationSpeed: 1250,
-            MaxGapMs: 160),
-
-        // 标准（推荐默认）：延续最顺手的 4 次折返（5 段，~86ms/段）手感
-        _ => new CursorShakeParameters(
-            WindowMs: 430,
-            RequiredReversals: 4,
-            MinSegmentDistance: 42,
-            MinOscillationDistance: 380,
-            MinTotalDistance: 460,
+            MinSegmentDistance: 48,
+            MinOscillationDistance: 500,
+            MinTotalDistance: 560,
             MinOscillationSpeed: 1100,
-            MaxGapMs: 150)
+            MaxGapMs: 190),
+
+        // 标准（推荐默认）：4 次折返（5 段），640ms 窗确保 110~125ms/段自然手速稳定触发
+        _ => new CursorShakeParameters(
+            WindowMs: 640,
+            RequiredReversals: 4,
+            MinSegmentDistance: 38,
+            MinOscillationDistance: 340,
+            MinTotalDistance: 400,
+            MinOscillationSpeed: 1000,
+            MaxGapMs: 170)
     };
 }
 
@@ -60,6 +70,13 @@ public enum CursorShakeEvent
     Triggered = 1,
     KeepAlive = 2
 }
+
+/// <summary>
+/// 单次相对位移评估结果（含触发事件与归一化晃动强度 [0, 1]，用于连续比例放大驱动）。
+/// </summary>
+public readonly record struct CursorShakeSample(
+    CursorShakeEvent Event,
+    double Intensity);
 
 /// <summary>
 /// 光标放大定位浮层动画状态
@@ -90,9 +107,6 @@ public static class CursorMagnifierGeometry
     public const double AnchorDipX = 130.0;
     public const double AnchorDipY = 130.0;
 
-    /// <summary>
-    /// 计算固定逻辑尺寸浮层窗口的左上角物理像素坐标，确保中心锚点 (130, 130) DIP 精确对齐真实光标尖端。
-    /// </summary>
     public static (int WinPhysX, int WinPhysY) ComputeWindowTopLeftPhysical(
         int cursorPhysX,
         int cursorPhysY,
@@ -108,11 +122,167 @@ public static class CursorMagnifierGeometry
 }
 
 /// <summary>
+/// 在线 RawCount -> 屏幕逻辑 DIP 增益校准器（零 Win32 依赖）：
+/// - 始终只从 Raw Input 出数（绝不双倍计数，且顶住屏幕边缘时照常输出）；
+/// - 仅在同 DPI 显示器、直线移动、未顶边、方向一致、比例位于合理物理区间 [0.15, 4.5] 内时用 EMA 平滑更新增益；
+/// - 彻底免疫光标瞬移 (SetCursorPos) 与跨 DPI 接缝污染。
+/// </summary>
+public sealed class CursorDeltaCalibrator
+{
+    public const double MinGain = 0.40;
+    public const double MaxGain = 2.60;
+    private const double MinAcceptedRawRatio = 0.15;
+    private const double MaxAcceptedRawRatio = 4.50;
+    private const long CalibrationWindowMaxMs = 120;
+    private const double MinRawPathForCalibration = 24.0;
+    private const double MinLinearityRatio = 0.85;
+    private const double MinScreenDipForCalibration = 10.0;
+    private const double MinDirectionCosine = 0.80;
+
+    private double _gain = 1.0;
+    private bool _hasCalibrated;
+    private long _windowStartMs = long.MinValue;
+    private int _startCursorPhysX;
+    private int _startCursorPhysY;
+    private double _startDpiScaleX = 1.0;
+    private double _startDpiScaleY = 1.0;
+    private double _accumRawDx;
+    private double _accumRawDy;
+    private double _accumRawPath;
+    private double _remX;
+    private double _remY;
+
+    public double CurrentGain => _gain;
+    public bool HasCalibrated => _hasCalibrated;
+
+    public void Reset()
+    {
+        _gain = 1.0;
+        _hasCalibrated = false;
+        ResetWindow();
+        _remX = 0.0;
+        _remY = 0.0;
+    }
+
+    public void ResetPendingWindow()
+    {
+        ResetWindow();
+        _remX = 0.0;
+        _remY = 0.0;
+    }
+
+    /// <summary>
+    /// 必须先于 ObserveScreenSample 调用：使用当前校准增益将单帧原始位移换算为屏幕逻辑 DIP（保留小数残差防吞帧）。
+    /// </summary>
+    public (int NormDx, int NormDy) NormalizeRawDelta(int rawDx, int rawDy)
+    {
+        if (rawDx == 0 && rawDy == 0)
+            return (0, 0);
+
+        if (_windowStartMs != long.MinValue)
+        {
+            _accumRawDx += rawDx;
+            _accumRawDy += rawDy;
+            _accumRawPath += double.Hypot(rawDx, rawDy);
+        }
+
+        double scaledX = rawDx * _gain + _remX;
+        double scaledY = rawDy * _gain + _remY;
+        int outX = (int)Math.Truncate(scaledX);
+        int outY = (int)Math.Truncate(scaledY);
+        _remX = scaledX - outX;
+        _remY = scaledY - outY;
+        return (outX, outY);
+    }
+
+    /// <summary>
+    /// 后于 NormalizeRawDelta 调用（约每 40ms 一次），校验本段移动质量后平滑更新 Raw -> DIP 增益。
+    /// </summary>
+    public void ObserveScreenSample(long nowMs, int cursorPhysX, int cursorPhysY, double dpiScaleX, double dpiScaleY)
+    {
+        double sx = dpiScaleX > 0.1 && double.IsFinite(dpiScaleX) ? dpiScaleX : 1.0;
+        double sy = dpiScaleY > 0.1 && double.IsFinite(dpiScaleY) ? dpiScaleY : 1.0;
+
+        if (_windowStartMs == long.MinValue)
+        {
+            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+            return;
+        }
+
+        long elapsed = nowMs - _windowStartMs;
+        if (elapsed < 0 || elapsed > CalibrationWindowMaxMs)
+        {
+            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+            return;
+        }
+
+        // 跨不同 DPI 缩放的显示器接缝时丢弃本窗，防止换算失真
+        if (Math.Abs(sx - _startDpiScaleX) > 0.01 || Math.Abs(sy - _startDpiScaleY) > 0.01)
+        {
+            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+            return;
+        }
+
+        if (_accumRawPath < MinRawPathForCalibration)
+            return;
+
+        double netRaw = double.Hypot(_accumRawDx, _accumRawDy);
+        if (netRaw >= _accumRawPath * MinLinearityRatio && netRaw > 1.0)
+        {
+            double screenDipX = (cursorPhysX - _startCursorPhysX) / sx;
+            double screenDipY = (cursorPhysY - _startCursorPhysY) / sy;
+            double screenDistDip = double.Hypot(screenDipX, screenDipY);
+
+            // 光标未顶边才更新增益
+            if (screenDistDip >= MinScreenDipForCalibration)
+            {
+                double cosAlign = (screenDipX * _accumRawDx + screenDipY * _accumRawDy) / (screenDistDip * netRaw);
+                double rawRatio = screenDistDip / netRaw;
+
+                // 方向一致且处于合理物理区间才学习，彻底过滤 SetCursorPos 瞬移污染
+                if (cosAlign >= MinDirectionCosine &&
+                    rawRatio >= MinAcceptedRawRatio &&
+                    rawRatio <= MaxAcceptedRawRatio)
+                {
+                    double observed = Math.Clamp(rawRatio, MinGain, MaxGain);
+                    _gain = _hasCalibrated
+                        ? (_gain * 0.80 + observed * 0.20)
+                        : (_gain * 0.50 + observed * 0.50);
+                    _hasCalibrated = true;
+                }
+            }
+        }
+
+        StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+    }
+
+    private void StartWindow(long nowMs, int cursorPhysX, int cursorPhysY, double sx, double sy)
+    {
+        _windowStartMs = nowMs;
+        _startCursorPhysX = cursorPhysX;
+        _startCursorPhysY = cursorPhysY;
+        _startDpiScaleX = sx;
+        _startDpiScaleY = sy;
+        _accumRawDx = 0.0;
+        _accumRawDy = 0.0;
+        _accumRawPath = 0.0;
+    }
+
+    private void ResetWindow()
+    {
+        _windowStartMs = long.MinValue;
+        _accumRawDx = 0.0;
+        _accumRawDy = 0.0;
+        _accumRawPath = 0.0;
+    }
+}
+
+/// <summary>
 /// 晃动鼠标检测算法内核（零 Win32 / 零 UI 依赖）：
-/// 1. 4ms 时间桶合桶：兼容 125Hz~8000Hz 鼠标，滤除单毫秒传感器毛刺并将滑动窗口长度稳定控制在 <= 130 项；
-/// 2. 4 轴（0° / 90° / 45° / 135°）独立波峰波谷极值法（ZigZag）：全面支持水平、垂直、斜向及画圈晃动，
-///    且绝不让不达标的副轴微抖抢占已达标主轴；
-/// 3. 真实往返振荡距离 2 * Min(正行程, 负行程) + 速度门控 + 手部停顿断链：彻底免疫单向甩鼠标、平移后微调凑单与慢速办公操作。
+/// 1. 同向 4ms 合桶：兼容 125Hz~8000Hz 高回报率鼠标，且严禁跨方向反转合并，彻底消除折返波峰互相抵消；
+/// 2. 4 轴（0°/90°/45°/135°）独立 ZigZag 极值法 + 360° 2D 路径曲折度（L/D）互补检测；
+/// 3. 首次反转峰值后爆发速度门控：彻底免疫“先慢移寻标再猛晃”的速度稀释，同时保持对慢速办公与平移微调的强防误触；
+/// 4. 输出连续晃动强度 Intensity ∈ [0.35, 1.0] 与平稳瞄准检测 IsRecentMotionCalm，支撑 macOS 级连续比例弹簧动效。
 /// </summary>
 public sealed class CursorShakeDetector
 {
@@ -145,12 +315,15 @@ public sealed class CursorShakeDetector
         double SpeedPerSecond,
         long LastReversalSeq);
 
-    private readonly List<MoveSample> _samples = new(160);
+    private readonly List<MoveSample> _samples = new(220);
     private CursorShakeSensitivity _sensitivity;
     private CursorShakeParameters _parameters;
     private long _nextSeq;
     private long _lastTimestampMs = long.MinValue;
     private long _lastConsumedReversalSeq;
+    private long _prevConsumedReversalSeq;
+    private long _lastConfirmedReversalMs = long.MinValue;
+    private long _prevConfirmedReversalMs = long.MinValue;
     private long _cooldownUntilMs = long.MinValue;
 
     public CursorShakeDetector(CursorShakeSensitivity sensitivity = CursorShakeSensitivity.Normal)
@@ -176,6 +349,7 @@ public sealed class CursorShakeDetector
 
     public CursorShakeParameters Parameters => _parameters;
     public long CooldownUntilMs => _cooldownUntilMs;
+    public double LastShakeIntensity { get; private set; }
 
     /// <summary>
     /// 当前窗口内已合桶的采样数量（供单元测试验证高频鼠标合桶上限）。
@@ -185,12 +359,18 @@ public sealed class CursorShakeDetector
     public bool IsInCooldown(long nowMs) => nowMs < _cooldownUntilMs;
 
     /// <summary>
-    /// 输入一条相对鼠标位移样本，返回是否触发放大或续期保活。
+    /// 兼容旧版调用入口：仅返回触发/保活事件。
     /// </summary>
-    public CursorShakeEvent RecordMove(long timestampMs, int dx, int dy, bool isCurrentlyActive)
+    public CursorShakeEvent RecordMove(long timestampMs, int dx, int dy, bool isCurrentlyActive) =>
+        EvaluateMove(timestampMs, dx, dy, isCurrentlyActive).Event;
+
+    /// <summary>
+    /// 输入一条归一化相对位移样本，返回触发/保活事件及归一化晃动强度 [0, 1]。
+    /// </summary>
+    public CursorShakeSample EvaluateMove(long timestampMs, int dx, int dy, bool isCurrentlyActive)
     {
         if (dx == 0 && dy == 0)
-            return CursorShakeEvent.None;
+            return new CursorShakeSample(CursorShakeEvent.None, 0.0);
 
         if (timestampMs < _lastTimestampMs)
         {
@@ -200,7 +380,7 @@ public sealed class CursorShakeDetector
 
         // 冷却期内丢弃尾震样本，防止缩回完成后惯性二次弹起
         if (!isCurrentlyActive && timestampMs < _cooldownUntilMs)
-            return CursorShakeEvent.None;
+            return new CursorShakeSample(CursorShakeEvent.None, 0.0);
 
         AppendOrCoalesceSample(timestampMs, dx, dy);
         TrimExpiredSamples(timestampMs);
@@ -216,39 +396,101 @@ public sealed class CursorShakeDetector
         PickBetterPassingAxis(ref best, EvaluateAxis(AxisKind.Y, orthoMinSeg, effectiveMaxGapMs));
         PickBetterPassingAxis(ref best, EvaluateAxis(AxisKind.DiagPos, diagMinSeg, effectiveMaxGapMs));
         PickBetterPassingAxis(ref best, EvaluateAxis(AxisKind.DiagNeg, diagMinSeg, effectiveMaxGapMs));
+        PickBetterPassingAxis(ref best, EvaluateTortuosity2D(effectiveMaxGapMs));
 
         if (!best.Passed)
-            return CursorShakeEvent.None;
+            return new CursorShakeSample(CursorShakeEvent.None, 0.0);
 
-        // 铁律：已消费过的历史折返绝不允许再次触发或保活（防止刚进入缩回/点击快收后微移 1px 二次反弹）
+        // 铁律：已消费过的历史折返绝不允许再次触发或保活
         if (best.LastReversalSeq <= _lastConsumedReversalSeq)
-            return CursorShakeEvent.None;
+            return new CursorShakeSample(CursorShakeEvent.None, 0.0);
 
+        _prevConsumedReversalSeq = _lastConsumedReversalSeq;
         _lastConsumedReversalSeq = best.LastReversalSeq;
-        return isCurrentlyActive ? CursorShakeEvent.KeepAlive : CursorShakeEvent.Triggered;
+        _prevConfirmedReversalMs = _lastConfirmedReversalMs;
+        _lastConfirmedReversalMs = timestampMs;
+
+        double distRatio = best.OscillationDistance / Math.Max(1.0, _parameters.MinOscillationDistance);
+        double speedRatio = best.SpeedPerSecond / Math.Max(1.0, _parameters.MinOscillationSpeed);
+        double revBonus = Math.Max(0, best.Reversals - _parameters.RequiredReversals) * 0.15;
+        double intensity = Math.Clamp(
+            0.45 + Math.Max(0.0, distRatio - 1.0) * 0.35 + Math.Max(0.0, speedRatio - 1.0) * 0.25 + revBonus,
+            0.35,
+            1.0);
+        LastShakeIntensity = intensity;
+
+        return new CursorShakeSample(
+            isCurrentlyActive ? CursorShakeEvent.KeepAlive : CursorShakeEvent.Triggered,
+            intensity);
     }
 
     /// <summary>
-    /// 动画彻底缩回并隐藏后（或点击快收时）调用，清空残留样本并启动短暂冷却期。
+    /// 当触发因瞬时状态（如 Windows 键入时自动隐藏指针尚未恢复）被延迟时，回滚本次消费标记，
+    /// 使下一帧指针显现后立刻触发而无需重新晃满一整轮。
     /// </summary>
+    public void RollbackLastConsume()
+    {
+        _lastConsumedReversalSeq = _prevConsumedReversalSeq;
+        _lastConfirmedReversalMs = _prevConfirmedReversalMs;
+    }
+
+    /// <summary>
+    /// 判断用户是否已停晃并开始低速平稳地向目标按钮瞄准移动：
+    /// 必须同时满足：距最近有效晃动折返 >= 140ms（绝不在晃动波峰误缩）+ 最近 120ms 存在单向平稳低速位移。
+    /// </summary>
+    public bool IsRecentMotionCalm(long nowMs)
+    {
+        if (_lastConfirmedReversalMs != long.MinValue && nowMs - _lastConfirmedReversalMs < 140)
+            return false;
+
+        long minTs = nowMs - 120;
+        double sumDx = 0.0;
+        double sumDy = 0.0;
+        double pathLen = 0.0;
+        int sampleCount = 0;
+        long oldestTs = long.MaxValue;
+        long newestTs = long.MinValue;
+
+        for (int i = _samples.Count - 1; i >= 0; i--)
+        {
+            MoveSample s = _samples[i];
+            if (s.EndTimestampMs < minTs)
+                break;
+
+            sumDx += s.Dx;
+            sumDy += s.Dy;
+            pathLen += double.Hypot(s.Dx, s.Dy);
+            sampleCount++;
+            if (s.StartTimestampMs < oldestTs) oldestTs = s.StartTimestampMs;
+            if (s.EndTimestampMs > newestTs) newestTs = s.EndTimestampMs;
+        }
+
+        if (sampleCount < 2 || pathLen < 12.0)
+            return false;
+
+        long spanMs = newestTs - oldestTs;
+        if (spanMs < 30)
+            return false;
+
+        double netDisp = double.Hypot(sumDx, sumDy);
+        if (netDisp < pathLen * 0.80)
+            return false;
+
+        double speedPerSec = pathLen * 1000.0 / Math.Clamp(spanMs, 30.0, 120.0);
+        return speedPerSec <= 550.0;
+    }
+
     public void NotifyShrinkCompleted(long timestampMs, int cooldownMs = DefaultCooldownMs)
     {
         ClearSamples();
         _cooldownUntilMs = timestampMs + Math.Max(0, cooldownMs);
     }
 
-    /// <summary>
-    /// 丢弃当前滑动窗口内的历史位移样本（用于按键按住拖拽、避让拦截或进入缩回期时隔离脏样本）；
-    /// 不清除已生效的冷却截止时间。
-    /// </summary>
     public void DiscardSamples()
     {
         ClearSamples();
     }
 
-    /// <summary>
-    /// 完全重置内部状态（禁用、锁屏、休眠等场景使用）。
-    /// </summary>
     public void Reset()
     {
         ClearSamples();
@@ -263,6 +505,10 @@ public sealed class CursorShakeDetector
             _samples.Clear();
         }
         _lastConsumedReversalSeq = 0;
+        _prevConsumedReversalSeq = 0;
+        _lastConfirmedReversalMs = long.MinValue;
+        _prevConfirmedReversalMs = long.MinValue;
+        LastShakeIntensity = 0.0;
     }
 
     private void AppendOrCoalesceSample(long timestampMs, int dx, int dy)
@@ -271,7 +517,13 @@ public sealed class CursorShakeDetector
         if (_samples.Count > 0)
         {
             MoveSample last = _samples[^1];
-            if (timestampMs - last.StartTimestampMs < CoalesceBucketMs)
+            bool sameTimeBucket = timestampMs - last.StartTimestampMs < CoalesceBucketMs;
+            // 严禁跨主方向反转合并（防快速折返抵消），同时容忍 4000Hz/8000Hz 副轴 ±2px 传感器微颤防合桶碎片化
+            long dot = (long)last.Dx * dx + (long)last.Dy * dy;
+            bool xCompatible = (long)last.Dx * dx >= 0 || Math.Abs(dx) <= 2 || Math.Abs(last.Dx) <= 2;
+            bool yCompatible = (long)last.Dy * dy >= 0 || Math.Abs(dy) <= 2 || Math.Abs(last.Dy) <= 2;
+            bool sameDirection = dot >= 0 && xCompatible && yCompatible;
+            if (sameTimeBucket && sameDirection)
             {
                 _samples[^1] = new MoveSample(
                     last.StartTimestampMs,
@@ -309,6 +561,9 @@ public sealed class CursorShakeDetector
         int confirmedDir = 0;
         double strokeStart = 0.0;
         double extreme = 0.0;
+        long extremeMs = long.MinValue;
+        long firstPeakMs = long.MinValue;
+        double postPeakDist = 0.0;
         int reversals = 0;
         double posDist = 0.0;
         double negDist = 0.0;
@@ -322,7 +577,6 @@ public sealed class CursorShakeDetector
         {
             MoveSample sample = _samples[i];
 
-            // 手部停顿超过 maxGapMs 时断开前段动作链，避免慢速分段办公操作被拼成一次晃动
             if (prevSampleEndMs != long.MinValue && sample.StartTimestampMs - prevSampleEndMs > maxGapMs)
             {
                 pos = 0.0;
@@ -331,6 +585,9 @@ public sealed class CursorShakeDetector
                 confirmedDir = 0;
                 strokeStart = 0.0;
                 extreme = 0.0;
+                extremeMs = long.MinValue;
+                firstPeakMs = long.MinValue;
+                postPeakDist = 0.0;
                 reversals = 0;
                 posDist = 0.0;
                 negDist = 0.0;
@@ -369,12 +626,14 @@ public sealed class CursorShakeDetector
                     confirmedDir = 1;
                     strokeStart = minPos;
                     extreme = pos;
+                    extremeMs = sample.EndTimestampMs;
                 }
                 else if (maxPos - pos >= minSegmentDistance)
                 {
                     confirmedDir = -1;
                     strokeStart = maxPos;
                     extreme = pos;
+                    extremeMs = sample.EndTimestampMs;
                 }
             }
             else if (confirmedDir > 0)
@@ -382,15 +641,27 @@ public sealed class CursorShakeDetector
                 if (pos > extreme)
                 {
                     extreme = pos;
+                    extremeMs = sample.EndTimestampMs;
                 }
                 else if (extreme - pos >= minSegmentDistance)
                 {
-                    posDist += extreme - strokeStart;
+                    double finishedLen = extreme - strokeStart;
+                    posDist += finishedLen;
+                    if (reversals == 0)
+                    {
+                        firstPeakMs = extremeMs != long.MinValue ? extremeMs : sample.StartTimestampMs;
+                    }
+                    else
+                    {
+                        postPeakDist += finishedLen;
+                    }
+
                     reversals++;
                     lastReversalSeq = sample.Seq;
                     confirmedDir = -1;
                     strokeStart = extreme;
                     extreme = pos;
+                    extremeMs = sample.EndTimestampMs;
                 }
             }
             else
@@ -398,36 +669,60 @@ public sealed class CursorShakeDetector
                 if (pos < extreme)
                 {
                     extreme = pos;
+                    extremeMs = sample.EndTimestampMs;
                 }
                 else if (pos - extreme >= minSegmentDistance)
                 {
-                    negDist += strokeStart - extreme;
+                    double finishedLen = strokeStart - extreme;
+                    negDist += finishedLen;
+                    if (reversals == 0)
+                    {
+                        firstPeakMs = extremeMs != long.MinValue ? extremeMs : sample.StartTimestampMs;
+                    }
+                    else
+                    {
+                        postPeakDist += finishedLen;
+                    }
+
                     reversals++;
                     lastReversalSeq = sample.Seq;
                     confirmedDir = 1;
                     strokeStart = extreme;
                     extreme = pos;
+                    extremeMs = sample.EndTimestampMs;
                 }
             }
         }
 
-        // 计入当前末段已确认方向的有效行程
         if (confirmedDir > 0)
         {
-            posDist += Math.Max(0.0, extreme - strokeStart);
+            double tail = Math.Max(0.0, extreme - strokeStart);
+            posDist += tail;
+            if (reversals > 0) postPeakDist += tail;
         }
         else if (confirmedDir < 0)
         {
-            negDist += Math.Max(0.0, strokeStart - extreme);
+            double tail = Math.Max(0.0, strokeStart - extreme);
+            negDist += tail;
+            if (reversals > 0) postPeakDist += tail;
         }
 
         double totalDistance = posDist + negDist;
-        // 真实往返振荡距离 = 总路程 - |净位移| = 2 * min(正向总行程, 负向总行程)，免疫单向大平移凑单
         double oscillationDistance = 2.0 * Math.Min(posDist, negDist);
         long activeSpanMs = chainStartMs == long.MinValue
             ? 60
             : Math.Max(60, chainEndMs - chainStartMs);
-        double speedPerSecond = oscillationDistance * 1000.0 / activeSpanMs;
+        double fullChainSpeed = oscillationDistance * 1000.0 / activeSpanMs;
+
+        // 首次反转峰值之后的爆发速度：彻底消除“先慢移找光标再猛晃”时的均速稀释
+        double postPeakSpeed = 0.0;
+        if (firstPeakMs != long.MinValue && reversals > 0)
+        {
+            long postPeakSpanMs = Math.Max(60, chainEndMs - firstPeakMs);
+            double balancedPostPeak = Math.Min(postPeakDist, oscillationDistance);
+            postPeakSpeed = balancedPostPeak * 1000.0 / postPeakSpanMs;
+        }
+        double speedPerSecond = Math.Max(fullChainSpeed, postPeakSpeed);
 
         bool passed =
             reversals >= _parameters.RequiredReversals &&
@@ -442,6 +737,145 @@ public sealed class CursorShakeDetector
             totalDistance,
             speedPerSecond,
             lastReversalSeq);
+    }
+
+    /// <summary>
+    /// 360° 各向同性路径曲折度（L / 包围盒对角线）互补评估：
+    /// 覆盖画圈、椭圆、8 字形等不规则手腕晃动，且平滑画圈时参考方向仅在真正 >110° 反转时翻转，绝不随切线漂移。
+    /// </summary>
+    private AxisEvaluation EvaluateTortuosity2D(int maxGapMs)
+    {
+        double minSeg2D = Math.Ceiling(_parameters.MinSegmentDistance * DiagonalSegmentMultiplier);
+        double px = 0.0;
+        double py = 0.0;
+        double minX = 0.0;
+        double maxX = 0.0;
+        double minY = 0.0;
+        double maxY = 0.0;
+        double pathLen = 0.0;
+
+        double chunkDx = 0.0;
+        double chunkDy = 0.0;
+        bool hasRefDir = false;
+        double refDirX = 0.0;
+        double refDirY = 0.0;
+        int turns = 0;
+        long lastTurnSeq = 0;
+        long firstTurnMs = long.MinValue;
+        double postTurnPath = 0.0;
+
+        long prevSampleEndMs = long.MinValue;
+        long chainStartMs = long.MinValue;
+        long chainEndMs = long.MinValue;
+
+        for (int i = 0; i < _samples.Count; i++)
+        {
+            MoveSample sample = _samples[i];
+
+            if (prevSampleEndMs != long.MinValue && sample.StartTimestampMs - prevSampleEndMs > maxGapMs)
+            {
+                px = 0.0;
+                py = 0.0;
+                minX = 0.0;
+                maxX = 0.0;
+                minY = 0.0;
+                maxY = 0.0;
+                pathLen = 0.0;
+                chunkDx = 0.0;
+                chunkDy = 0.0;
+                hasRefDir = false;
+                refDirX = 0.0;
+                refDirY = 0.0;
+                turns = 0;
+                lastTurnSeq = 0;
+                firstTurnMs = long.MinValue;
+                postTurnPath = 0.0;
+                chainStartMs = long.MinValue;
+                chainEndMs = long.MinValue;
+            }
+            prevSampleEndMs = sample.EndTimestampMs;
+
+            double stepLen = double.Hypot(sample.Dx, sample.Dy);
+            if (stepLen < 1e-6)
+                continue;
+
+            if (chainStartMs == long.MinValue)
+                chainStartMs = sample.StartTimestampMs;
+            chainEndMs = sample.EndTimestampMs;
+
+            px += sample.Dx;
+            py += sample.Dy;
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+
+            pathLen += stepLen;
+            if (turns > 0)
+                postTurnPath += stepLen;
+
+            chunkDx += sample.Dx;
+            chunkDy += sample.Dy;
+            double chunkLen = double.Hypot(chunkDx, chunkDy);
+            if (chunkLen >= minSeg2D)
+            {
+                double ux = chunkDx / chunkLen;
+                double uy = chunkDy / chunkLen;
+                if (!hasRefDir)
+                {
+                    hasRefDir = true;
+                    refDirX = ux;
+                    refDirY = uy;
+                }
+                else
+                {
+                    double dot = ux * refDirX + uy * refDirY;
+                    if (dot < -0.35)
+                    {
+                        if (turns == 0)
+                            firstTurnMs = sample.StartTimestampMs;
+                        turns++;
+                        lastTurnSeq = sample.Seq;
+                        refDirX = ux;
+                        refDirY = uy;
+                    }
+                }
+
+                chunkDx = 0.0;
+                chunkDy = 0.0;
+            }
+        }
+
+        double diag = double.Hypot(maxX - minX, maxY - minY);
+        double tortuosity = diag > 1e-3 ? pathLen / diag : 0.0;
+        double effectiveOsc = Math.Max(0.0, pathLen - diag);
+        long activeSpanMs = chainStartMs == long.MinValue
+            ? 60
+            : Math.Max(60, chainEndMs - chainStartMs);
+        double fullSpeed = effectiveOsc * 1000.0 / activeSpanMs;
+        double postTurnSpeed = 0.0;
+        if (firstTurnMs != long.MinValue && turns > 0)
+        {
+            long postSpan = Math.Max(60, chainEndMs - firstTurnMs);
+            postTurnSpeed = Math.Min(postTurnPath, effectiveOsc) * 1000.0 / postSpan;
+        }
+        double speedPerSecond = Math.Max(fullSpeed, postTurnSpeed);
+
+        bool passed =
+            diag >= _parameters.MinSegmentDistance * 1.4 &&
+            turns >= _parameters.RequiredReversals &&
+            tortuosity >= _parameters.RequiredReversals * 0.95 &&
+            effectiveOsc >= _parameters.MinOscillationDistance &&
+            pathLen >= _parameters.MinTotalDistance &&
+            speedPerSecond >= _parameters.MinOscillationSpeed;
+
+        return new AxisEvaluation(
+            passed,
+            turns,
+            effectiveOsc,
+            pathLen,
+            speedPerSecond,
+            lastTurnSeq);
     }
 
     private static void PickBetterPassingAxis(ref AxisEvaluation best, AxisEvaluation candidate)
@@ -463,8 +897,10 @@ public sealed class CursorShakeDetector
 }
 
 /// <summary>
-/// 光标放大定位纯时间戳动画状态机（零 UI 依赖）：
-/// Hidden -> Expanding(150ms, 轻微弹性) -> Holding(保活 300ms) -> Shrinking(常规 220ms / 点击快收 110ms) -> Hidden。
+/// macOS 级连续能量比例放大 + 闭式解析临界阻尼弹簧动画器（零 UI 依赖，任意帧率无条件稳定）：
+/// - 轻晃达门槛即按比例放大给足视觉反馈，持续/用力晃动通过解析弹簧丝滑推满至 TargetScale；
+/// - 检测到平稳瞄准移动时（NotifyCalmMotion）在满足最短可视时长后提前柔和收拢，不挡按钮；
+/// - 点击鼠标立即 110ms 快收，缩回中途再晃动平滑承接当前缩放与透明度零闪烁反弹。
 /// </summary>
 public sealed class CursorMagnifierAnimator
 {
@@ -476,19 +912,30 @@ public sealed class CursorMagnifierAnimator
     public const int HoldDurationMs = 300;
     public const int NormalShrinkDurationMs = 220;
     public const int ClickShrinkDurationMs = 110;
+    public const int CalmMotionMinVisibleMs = 160;
+    public const int CalmMotionGraceMs = 90;
+
+    private const double ExpandSpringOmega = 24.0;
+    private const double HoldSpringOmega = 28.0;
 
     private double _targetScale = DefaultScale;
+    private double _activeTargetScale = DefaultScale;
     private CursorMagnifierPhase _phase = CursorMagnifierPhase.Hidden;
     private long _phaseStartMs;
+    private long _sessionStartMs;
+    private long _lastUpdateMs;
     private long _holdUntilMs;
     private double _transitionStartScale = 1.0;
     private double _currentScale = 1.0;
+    private double _scaleVelocity;
     private double _transitionStartOpacity;
+    private double _shrinkStartOpacity = 1.0;
     private double _currentOpacity;
     private int _shrinkDurationMs = NormalShrinkDurationMs;
 
     public CursorMagnifierPhase Phase => _phase;
     public double CurrentScale => _currentScale;
+    public double ActiveTargetScale => _activeTargetScale;
     public double CurrentOpacity => _currentOpacity;
     public long HoldUntilMs => _holdUntilMs;
     public bool IsVisible => _phase != CursorMagnifierPhase.Hidden;
@@ -497,7 +944,18 @@ public sealed class CursorMagnifierAnimator
     public double TargetScale
     {
         get => _targetScale;
-        set => _targetScale = ClampScale(value);
+        set
+        {
+            _targetScale = ClampScale(value);
+            if (_phase == CursorMagnifierPhase.Hidden)
+            {
+                _activeTargetScale = _targetScale;
+            }
+            else if (_activeTargetScale > _targetScale)
+            {
+                _activeTargetScale = _targetScale;
+            }
+        }
     }
 
     public static double ClampScale(double scale)
@@ -508,19 +966,23 @@ public sealed class CursorMagnifierAnimator
     }
 
     /// <summary>
-    /// 触发晃动放大（若正在缩回则从当前缩放比例平滑反向弹起）。
+    /// 兼容旧签名：满强度（intensity = 1.0）触发晃动放大。
     /// </summary>
-    public void TriggerShake(long nowMs)
+    public void TriggerShake(long nowMs) => TriggerShake(nowMs, intensity: 1.0);
+
+    /// <summary>
+    /// 按连续晃动强度 [0, 1] 触发比例放大（若正在缩回则从当前缩放与透明度平滑反向弹起）。
+    /// </summary>
+    public void TriggerShake(long nowMs, double intensity)
     {
         if (_phase is CursorMagnifierPhase.Expanding or CursorMagnifierPhase.Holding)
         {
-            ExtendHold(nowMs);
+            ExtendHold(nowMs, intensity);
             return;
         }
 
         if (_phase == CursorMagnifierPhase.Shrinking)
         {
-            // 先按 nowMs 评估当前精确缩回状态，反向弹起时连续承接缩放与透明度，避免闪灭 1 帧
             CursorMagnifierFrame currentShrink = EvaluateShrinkingFrame(nowMs);
             if (currentShrink.Phase == CursorMagnifierPhase.Hidden)
             {
@@ -539,17 +1001,26 @@ public sealed class CursorMagnifierAnimator
             _transitionStartOpacity = 0.0;
         }
 
+        _activeTargetScale = ComputeProportionalScale(intensity);
         _currentScale = _transitionStartScale;
+        _scaleVelocity = 0.0;
         _currentOpacity = _transitionStartOpacity;
         _phaseStartMs = nowMs;
+        _sessionStartMs = nowMs;
+        _lastUpdateMs = nowMs;
         _holdUntilMs = Math.Max(nowMs + HoldDurationMs, nowMs + ExpandDurationMs);
         _phase = CursorMagnifierPhase.Expanding;
     }
 
     /// <summary>
-    /// 持续晃动期间刷新保活截止时间。
+    /// 兼容旧签名：满强度续期保活。
     /// </summary>
-    public void ExtendHold(long nowMs)
+    public void ExtendHold(long nowMs) => ExtendHold(nowMs, intensity: 1.0);
+
+    /// <summary>
+    /// 持续晃动期间刷新保活截止时间，并在晃动更剧烈时连续抬升目标缩放倍数直至 TargetScale。
+    /// </summary>
+    public void ExtendHold(long nowMs, double intensity)
     {
         if (_phase == CursorMagnifierPhase.Hidden)
             return;
@@ -564,35 +1035,69 @@ public sealed class CursorMagnifierAnimator
         {
             _holdUntilMs = targetHoldUntil;
         }
+
+        double desired = ComputeProportionalScale(intensity);
+        if (desired > _activeTargetScale)
+        {
+            _activeTargetScale = desired;
+        }
     }
 
     /// <summary>
-    /// 点击鼠标按键时触发快速缩回（110ms），不遮挡后续操作。
+    /// 用户停晃并开始低速平稳瞄准目标时，在保护最短可视时长后提前柔和收拢，不挡视线。
     /// </summary>
+    public void NotifyCalmMotion(long nowMs)
+    {
+        if (_phase != CursorMagnifierPhase.Holding)
+            return;
+
+        if (nowMs - _sessionStartMs < CalmMotionMinVisibleMs)
+            return;
+
+        long calmDeadline = nowMs + CalmMotionGraceMs;
+        if (calmDeadline < _holdUntilMs)
+        {
+            _holdUntilMs = calmDeadline;
+        }
+    }
+
     public void TriggerClickShrink(long nowMs) => BeginShrink(nowMs, ClickShrinkDurationMs);
 
-    /// <summary>
-    /// 避让条件命中时触发常规平滑缩回（220ms）。
-    /// </summary>
     public void TriggerNormalShrink(long nowMs) => BeginShrink(nowMs, NormalShrinkDurationMs);
 
     /// <summary>
-    /// 锁屏/隐私遮罩/休眠/退出时立即复位隐藏。
+    /// 浮层线程真正开始渲染首帧时调用：仅针对从 Hidden 态冷起的会话重锚起始时间戳，
+    /// 避免跨线程投递延迟导致首帧跳过 1x 生长过程直接瞬移弹出。
     /// </summary>
+    public void AnchorSessionStart(long nowMs)
+    {
+        if (_phase == CursorMagnifierPhase.Expanding &&
+            _transitionStartScale <= 1.001 &&
+            _transitionStartOpacity <= 0.001)
+        {
+            _phaseStartMs = nowMs;
+            _sessionStartMs = nowMs;
+            _lastUpdateMs = nowMs;
+            _holdUntilMs = Math.Max(nowMs + HoldDurationMs, nowMs + ExpandDurationMs);
+        }
+    }
+
     public void HideImmediate()
     {
         _phase = CursorMagnifierPhase.Hidden;
+        _activeTargetScale = _targetScale;
         _currentScale = 1.0;
         _transitionStartScale = 1.0;
+        _scaleVelocity = 0.0;
         _currentOpacity = 0.0;
         _transitionStartOpacity = 0.0;
+        _shrinkStartOpacity = 1.0;
         _holdUntilMs = 0;
         _phaseStartMs = 0;
+        _sessionStartMs = 0;
+        _lastUpdateMs = 0;
     }
 
-    /// <summary>
-    /// 按当前单调时间戳步进并返回渲染帧参数。
-    /// </summary>
     public CursorMagnifierFrame Update(long nowMs)
     {
         if (_phase == CursorMagnifierPhase.Hidden)
@@ -603,9 +1108,22 @@ public sealed class CursorMagnifierAnimator
         if (_phase == CursorMagnifierPhase.Expanding)
         {
             double elapsed = Math.Max(0, nowMs - _phaseStartMs);
+            double dtSec = Math.Clamp((nowMs - _lastUpdateMs) / 1000.0, 0.0, 1.0);
+            _lastUpdateMs = nowMs;
+
             if (elapsed >= ExpandDurationMs)
             {
-                _currentScale = _targetScale;
+                if (dtSec >= ExpandDurationMs / 1000.0 || Math.Abs(_currentScale - _activeTargetScale) < 0.02)
+                {
+                    _currentScale = _activeTargetScale;
+                    _scaleVelocity = 0.0;
+                }
+                else
+                {
+                    StepCriticallyDampedSpring(ref _currentScale, ref _scaleVelocity, _activeTargetScale, ExpandSpringOmega, dtSec);
+                    _currentScale = Math.Max(1.0, _currentScale);
+                }
+
                 _currentOpacity = 1.0;
                 _phase = CursorMagnifierPhase.Holding;
                 if (nowMs >= _holdUntilMs)
@@ -616,9 +1134,13 @@ public sealed class CursorMagnifierAnimator
                 return new CursorMagnifierFrame(CursorMagnifierPhase.Holding, _currentScale, 1.0, JustHidden: false);
             }
 
+            if (dtSec > 0.0)
+            {
+                StepCriticallyDampedSpring(ref _currentScale, ref _scaleVelocity, _activeTargetScale, ExpandSpringOmega, dtSec);
+                _currentScale = Math.Max(1.0, _currentScale);
+            }
+
             double t = elapsed / ExpandDurationMs;
-            double eased = EaseOutSubtleBack(t);
-            _currentScale = Math.Max(1.0, _transitionStartScale + (_targetScale - _transitionStartScale) * eased);
             double fadeProgress = t < 0.25 ? t / 0.25 : 1.0;
             _currentOpacity = Math.Clamp(_transitionStartOpacity + (1.0 - _transitionStartOpacity) * fadeProgress, 0.0, 1.0);
             return new CursorMagnifierFrame(CursorMagnifierPhase.Expanding, _currentScale, _currentOpacity, JustHidden: false);
@@ -626,7 +1148,23 @@ public sealed class CursorMagnifierAnimator
 
         if (_phase == CursorMagnifierPhase.Holding)
         {
-            _currentScale = _targetScale;
+            double dtSec = Math.Clamp((nowMs - _lastUpdateMs) / 1000.0, 0.0, 1.0);
+            _lastUpdateMs = nowMs;
+
+            if (dtSec > 0.0)
+            {
+                if (dtSec >= 0.15)
+                {
+                    _currentScale = _activeTargetScale;
+                    _scaleVelocity = 0.0;
+                }
+                else
+                {
+                    StepCriticallyDampedSpring(ref _currentScale, ref _scaleVelocity, _activeTargetScale, HoldSpringOmega, dtSec);
+                    _currentScale = Math.Max(1.0, _currentScale);
+                }
+            }
+
             _currentOpacity = 1.0;
             if (nowMs >= _holdUntilMs)
             {
@@ -639,6 +1177,39 @@ public sealed class CursorMagnifierAnimator
         return EvaluateShrinkingFrame(nowMs);
     }
 
+    private double ComputeProportionalScale(double intensity)
+    {
+        double clamped = double.IsFinite(intensity) ? Math.Clamp(intensity, 0.0, 1.0) : 1.0;
+        double minActiveScale = Math.Min(_targetScale, Math.Max(MinScale, 1.0 + (_targetScale - 1.0) * 0.55));
+        return minActiveScale + (_targetScale - minActiveScale) * clamped;
+    }
+
+    /// <summary>
+    /// 闭式解析临界阻尼弹簧：任意 dt > 0 无条件稳定，支持 60Hz/144Hz/240Hz 与大跨度单测跳跃。
+    /// </summary>
+    private static void StepCriticallyDampedSpring(
+        ref double value,
+        ref double velocity,
+        double target,
+        double omegaRadPerSec,
+        double dtSeconds)
+    {
+        if (dtSeconds <= 0.0)
+            return;
+
+        double delta = value - target;
+        double exp = Math.Exp(-omegaRadPerSec * dtSeconds);
+        double c2 = velocity + omegaRadPerSec * delta;
+        value = target + (delta + c2 * dtSeconds) * exp;
+        velocity = (c2 - omegaRadPerSec * (delta + c2 * dtSeconds)) * exp;
+
+        if (Math.Abs(value - target) < 0.0005 && Math.Abs(velocity) < 0.005)
+        {
+            value = target;
+            velocity = 0.0;
+        }
+    }
+
     private void BeginShrink(long nowMs, int durationMs)
     {
         if (_phase == CursorMagnifierPhase.Hidden)
@@ -646,31 +1217,35 @@ public sealed class CursorMagnifierAnimator
 
         if (_phase == CursorMagnifierPhase.Shrinking)
         {
-            // 若已在常规缩回途中收到点击事件，则按剩余比例切换为更快的点击缩回
             if (durationMs < _shrinkDurationMs)
             {
+                CursorMagnifierFrame cur = EvaluateShrinkingFrame(nowMs);
+                if (cur.Phase == CursorMagnifierPhase.Hidden)
+                    return;
+
                 double currentElapsed = Math.Max(0, nowMs - _phaseStartMs);
                 double remainingRatio = Math.Clamp(1.0 - currentElapsed / Math.Max(1, _shrinkDurationMs), 0.0, 1.0);
                 int fasterDuration = Math.Max(30, (int)Math.Round(durationMs * remainingRatio));
-                _transitionStartScale = Math.Max(1.0, _currentScale);
+                _transitionStartScale = Math.Max(1.0, cur.Scale);
+                _shrinkStartOpacity = Math.Clamp(cur.Opacity, 0.0, 1.0);
                 _phaseStartMs = nowMs;
                 _shrinkDurationMs = fasterDuration;
             }
             return;
         }
 
-        // 先根据 nowMs 计算当前精确缩放值，杜绝点击中断时缩放跳变
-        if (_phase == CursorMagnifierPhase.Expanding)
+        // 先按 nowMs 步进弹簧获取精确缩放值，杜绝点击中断时缩放跳变
+        double dtSec = Math.Clamp((nowMs - _lastUpdateMs) / 1000.0, 0.0, 1.0);
+        if (dtSec > 0.0)
         {
-            double t = Math.Clamp((nowMs - _phaseStartMs) / (double)ExpandDurationMs, 0.0, 1.0);
-            _currentScale = Math.Max(1.0, _transitionStartScale + (_targetScale - _transitionStartScale) * EaseOutSubtleBack(t));
-        }
-        else if (_phase == CursorMagnifierPhase.Holding)
-        {
-            _currentScale = _targetScale;
+            double omega = _phase == CursorMagnifierPhase.Expanding ? ExpandSpringOmega : HoldSpringOmega;
+            StepCriticallyDampedSpring(ref _currentScale, ref _scaleVelocity, _activeTargetScale, omega, dtSec);
         }
 
+        _lastUpdateMs = nowMs;
+        _scaleVelocity = 0.0;
         _transitionStartScale = Math.Max(1.0, _currentScale);
+        _shrinkStartOpacity = Math.Clamp(_currentOpacity, 0.0, 1.0);
         _phaseStartMs = nowMs;
         _shrinkDurationMs = Math.Max(1, durationMs);
         _phase = CursorMagnifierPhase.Shrinking;
@@ -682,10 +1257,13 @@ public sealed class CursorMagnifierAnimator
         if (elapsed >= _shrinkDurationMs)
         {
             _phase = CursorMagnifierPhase.Hidden;
+            _activeTargetScale = _targetScale;
             _currentScale = 1.0;
             _transitionStartScale = 1.0;
+            _scaleVelocity = 0.0;
             _currentOpacity = 0.0;
             _transitionStartOpacity = 0.0;
+            _shrinkStartOpacity = 1.0;
             _holdUntilMs = 0;
             return new CursorMagnifierFrame(CursorMagnifierPhase.Hidden, 1.0, 0.0, JustHidden: true);
         }
@@ -693,19 +1271,12 @@ public sealed class CursorMagnifierAnimator
         double t = elapsed / _shrinkDurationMs;
         double eased = EaseInOutCubic(t);
         _currentScale = _transitionStartScale + (1.0 - _transitionStartScale) * eased;
-        // 尾段 35% 平滑淡出，交接回系统原光标无闪烁
-        double opacity = t < 0.65 ? 1.0 : Math.Clamp(1.0 - (t - 0.65) / 0.35, 0.0, 1.0);
+        // 若由半透明状态中断或升级缩回，则从当前透明度单调平滑淡出，绝不闪回 1.0
+        double opacity = _shrinkStartOpacity < 0.999
+            ? Math.Clamp(_shrinkStartOpacity * (1.0 - t), 0.0, 1.0)
+            : (t < 0.65 ? 1.0 : Math.Clamp(1.0 - (t - 0.65) / 0.35, 0.0, 1.0));
         _currentOpacity = opacity;
         return new CursorMagnifierFrame(CursorMagnifierPhase.Shrinking, _currentScale, opacity, JustHidden: false);
-    }
-
-    // 轻微弹性 BackOut（s = 0.72 峰值约超调 2.6%，丝滑不夸张）
-    private static double EaseOutSubtleBack(double t)
-    {
-        const double s = 0.72;
-        const double c3 = s + 1.0;
-        double tm1 = t - 1.0;
-        return 1.0 + c3 * tm1 * tm1 * tm1 + s * tm1 * tm1;
     }
 
     private static double EaseInOutCubic(double t) =>

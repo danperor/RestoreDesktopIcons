@@ -45,7 +45,19 @@ internal static class CursorShakeLocateTests
             ("C14_高敏正常平移加微调与停顿办公操作绝不误触", T_HighSensitivityRejectsGlidePlusJitterAndPausedWork),
             ("C15_低敏自然人手节奏大幅晃动稳定触发且拒绝轻晃", T_LowSensitivityTriggersAtNaturalHumanPace),
             ("C16_画圈与斜向轻晃精准触发", T_CircularAndDiagonalShakesTriggerSmoothly),
-            ("C17_高频8000Hz采样4ms合桶控长且检出一致", T_HighPollingRateCoalescingCapsBucketsAndDetects)
+            ("C17_高频8000Hz采样4ms合桶控长且检出一致", T_HighPollingRateCoalescingCapsBucketsAndDetects),
+            ("C18_4ms合桶不跨反向折返抵消波峰", C18_CoalescingNeverCancelsOppositeReversalPeaks),
+            ("C19_真实连续正弦波人手自然节奏115ms每段稳定触发", C19_ContinuousSinusoidalHumanPaceTriggersReliably),
+            ("C20_晃动前慢速寻标平移绝不稀释后续晃动速度", C20_PreShakeSlowGlideNeverDilutesBurstSpeed),
+            ("C21_在线DPI增益校准器_低高DPI自适应_顶边与瞬移免疫", C21_DeltaCalibratorAdaptsDpiAndIgnoresEdgeAndWarp),
+            ("C22_多屏全屏避让仅拦截光标所在同屏_跨屏不误杀", C22_MultiMonitorFullscreenOnlyBlocksCursorMonitor),
+            ("C23_连续能量比例放大与解析临界阻尼弹簧平滑追随", C23_ProportionalEnergyScaleAndCriticallyDampedSpring),
+            ("C24_平稳瞄准判定与NotifyCalmMotion提前让路_晃动波峰绝不误缩", C24_CalmAimingShortensHoldWithoutInterruptingShake),
+            ("C25_瞬时光标隐藏回滚消费标记_下帧恢复立即可触发", C25_RollbackLastConsumeAllowsImmediateTriggerAfterTransientHide),
+            ("C26_常规缩回尾段点击快收缩放连续且透明度不闪回1", C26_ClickUpgradeDuringShrinkPreservesScaleAndOpacity),
+            ("C27_平稳瞄准拒绝短时高速起滑误判", C27_CalmAimingRejectsShortFastFlick),
+            ("C28_高频4000Hz伴随副轴微颤仍稳定合桶检出", C28_HighPollingWithOrthogonalJitterKeepsBucketsBounded),
+            ("C29_冷起会话首帧重锚不跳过生长动画_反弹不重置", C29_AnchorSessionStartPreventsPopInWithoutBreakingReBounce)
         };
 
         int passed = 0;
@@ -718,6 +730,325 @@ internal static class CursorShakeLocateTests
         Assert(triggered, "高频微包采样下的标准晃动应精准触发");
         Assert(detector.SampleBucketCount <= 120,
             $"4ms 合桶后滑动窗口桶数量应受控在 <= 120，实际={detector.SampleBucketCount}");
+    }
+
+    private static void C18_CoalescingNeverCancelsOppositeReversalPeaks()
+    {
+        // 复现 15.6ms/4ms 同桶反向抵消 Bug：相邻 1ms 内立刻反向折返，绝不能被正负相加抵消归零
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool triggered = false;
+        (int Dx, int Dy)[] rapidReversals = [(100, 0), (-100, 0), (100, 0), (-100, 0), (100, 0)];
+        long t = 1000;
+        foreach (var (dx, dy) in rapidReversals)
+        {
+            if (detector.RecordMove(t, dx, dy, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                triggered = true;
+            }
+            t += 1; // 仅隔 1ms (< 4ms 合桶窗)，验证同向才合桶、反向必分桶
+        }
+        Assert(triggered, "4ms 合桶窗内快速反向折返绝不能互相抵消导致漏触发");
+    }
+
+    private static void C19_ContinuousSinusoidalHumanPaceTriggersReliably()
+    {
+        // 真实人手自然连续正弦晃动：5 段 × 115ms/段、单段振幅 130px、按 8ms (125Hz) 连续采样
+        // 旧 430ms 窗口会在第 5 段淘汰第 1 段导致永远凑不够 4 次折返；升级后必须稳定触发
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool triggered = false;
+        double prevX = -65.0;
+        long baseMs = 2000;
+
+        for (int ms = 8; ms <= 575; ms += 8)
+        {
+            double x = -65.0 * Math.Cos(Math.PI * ms / 115.0);
+            int dx = (int)Math.Round(x - prevX);
+            prevX += dx;
+            if (dx != 0 && detector.RecordMove(baseMs + ms, dx, 0, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                triggered = true;
+            }
+        }
+
+        Assert(triggered, "115ms/段真实连续正弦晃动在标准档必须稳定触发，不得被窗口提前裁切第 1 段");
+    }
+
+    private static void C20_PreShakeSlowGlideNeverDilutesBurstSpeed()
+    {
+        // 复现“先慢移寻标 252ms，没停顿直接猛晃”：全链均速约 847/s < 1000/s，但首次反转峰值后爆发速度 1818/s
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        long t = 1000;
+
+        // 阶段 1：慢速右滑寻标（10 步 × 15px = 150px，耗时 252ms，速度仅 595/s）
+        for (int i = 0; i < 10; i++)
+        {
+            Assert(detector.RecordMove(t, 15, 0, isCurrentlyActive: false) == CursorShakeEvent.None, "慢速寻标阶段不应触发");
+            t += 28;
+        }
+
+        // 阶段 2：无停顿直接猛晃 4 段（每段 55ms）
+        bool triggered = false;
+        foreach (int dx in new[] { -100, 100, -100, 100 })
+        {
+            if (detector.RecordMove(t, dx, 0, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                triggered = true;
+            }
+            t += 55;
+        }
+
+        Assert(triggered, "晃动前的慢速寻标平移绝不能拉低均速导致后续猛晃漏触发");
+    }
+
+    private static void C21_DeltaCalibratorAdaptsDpiAndIgnoresEdgeAndWarp()
+    {
+        // 1. 低 DPI 办公鼠（raw=40 移动 screen=80 DIP）-> 增益收敛靠近 2.0
+        var lowDpiCal = new CursorDeltaCalibrator();
+        long t = 1000;
+        int curX = 100;
+        lowDpiCal.ObserveScreenSample(t, curX, 100, 1.0, 1.0);
+        for (int i = 0; i < 8; i++)
+        {
+            t += 40;
+            _ = lowDpiCal.NormalizeRawDelta(40, 0);
+            curX += 80;
+            lowDpiCal.ObserveScreenSample(t, curX, 100, 1.0, 1.0);
+        }
+        Assert(lowDpiCal.HasCalibrated && lowDpiCal.CurrentGain > 1.75 && lowDpiCal.CurrentGain <= 2.05,
+            $"低 DPI 鼠标增益应平滑收敛接近 2.0，实际={lowDpiCal.CurrentGain:F3}");
+
+        // 2. 光标顶住屏幕边缘（raw=60 但 screen 位移=0）-> 必须保持已学增益不下降
+        double gainBeforeEdge = lowDpiCal.CurrentGain;
+        t += 40;
+        var (edgeNormDx, _) = lowDpiCal.NormalizeRawDelta(60, 0);
+        lowDpiCal.ObserveScreenSample(t, curX, 100, 1.0, 1.0);
+        AssertNear(lowDpiCal.CurrentGain, gainBeforeEdge, "光标顶边时绝不能污染拉低已学增益");
+        Assert(edgeNormDx >= 100, $"顶边时仍应按已学增益放大原始位移，实际={edgeNormDx}");
+
+        // 3. SetCursorPos 光标瞬移 900px 或反向瞬移 -> 必须被离群与方向校验过滤，绝不污染增益
+        t += 40;
+        _ = lowDpiCal.NormalizeRawDelta(30, 0);
+        lowDpiCal.ObserveScreenSample(t, curX + 900, 100, 1.0, 1.0);
+        AssertNear(lowDpiCal.CurrentGain, gainBeforeEdge, "光标瞬移 900px 必须被过滤，绝不能污染增益");
+
+        t += 40;
+        _ = lowDpiCal.NormalizeRawDelta(40, 0);
+        lowDpiCal.ObserveScreenSample(t, curX + 820, 100, 1.0, 1.0);
+        AssertNear(lowDpiCal.CurrentGain, gainBeforeEdge, "与原始位移反向的屏幕跳变必须被过滤");
+
+        // 4. 高 DPI 游戏鼠降速（raw=100 移动 screen=50 DIP）-> 增益收敛靠近 0.5
+        var highDpiCal = new CursorDeltaCalibrator();
+        t = 5000;
+        curX = 200;
+        highDpiCal.ObserveScreenSample(t, curX, 200, 1.0, 1.0);
+        for (int i = 0; i < 8; i++)
+        {
+            t += 40;
+            _ = highDpiCal.NormalizeRawDelta(100, 0);
+            curX += 50;
+            highDpiCal.ObserveScreenSample(t, curX, 200, 1.0, 1.0);
+        }
+        Assert(highDpiCal.HasCalibrated && highDpiCal.CurrentGain < 0.65 && highDpiCal.CurrentGain >= 0.45,
+            $"高 DPI 降速鼠标增益应平滑收敛接近 0.5，实际={highDpiCal.CurrentGain:F3}");
+    }
+
+    private static void C22_MultiMonitorFullscreenOnlyBlocksCursorMonitor()
+    {
+        var mon1 = new IntPtr(0x1001);
+        var mon2 = new IntPtr(0x2002);
+
+        Assert(DesktopLayoutProfileManager.ShouldBlockCursorOnMonitor(true, mon1, mon1),
+            "前台全屏应用与光标在同一显示器时必须避让拦截");
+        Assert(!DesktopLayoutProfileManager.ShouldBlockCursorOnMonitor(true, mon2, mon1),
+            "副屏全屏看视频而光标在主屏办公时绝不能误杀主屏定位");
+        Assert(!DesktopLayoutProfileManager.ShouldBlockCursorOnMonitor(false, mon1, mon1),
+            "非全屏前台窗口不应拦截");
+    }
+
+    private static void C23_ProportionalEnergyScaleAndCriticallyDampedSpring()
+    {
+        var anim = new CursorMagnifierAnimator { TargetScale = 4.0 };
+
+        // 1. 轻晃（intensity = 0.4）-> 动态目标应在 [2.65, 3.6]，严格小于满额 4.0x
+        anim.TriggerShake(1000, intensity: 0.4);
+        Assert(anim.ActiveTargetScale > 2.65 && anim.ActiveTargetScale < 3.6,
+            $"轻晃目标倍数应按比例介于 (2.65, 3.6)，实际={anim.ActiveTargetScale:F3}");
+
+        // 模拟 120Hz（8ms/帧）连续步进 160ms，验证解析弹簧单调平滑无发散
+        double prevScale = 1.0;
+        for (long ts = 1008; ts <= 1160; ts += 8)
+        {
+            var f = anim.Update(ts);
+            Assert(double.IsFinite(f.Scale) && f.Scale >= prevScale - 0.001 && f.Scale <= anim.ActiveTargetScale + 0.01,
+                $"120Hz 弹簧步进必须单调平滑无超调爆炸: ts={ts}, prev={prevScale:F3}, cur={f.Scale:F3}");
+            prevScale = f.Scale;
+        }
+        Assert(prevScale > 2.8 && prevScale < 3.5, $"轻晃稳态缩放应停在比例目标附近，实际={prevScale:F3}");
+
+        // 2. 继续猛晃（ExtendHold intensity = 1.0）-> 目标抬升至 4.0x，弹簧平滑追随直至满额
+        anim.ExtendHold(1168, intensity: 1.0);
+        AssertNear(anim.ActiveTargetScale, 4.0, "猛晃后动态目标倍数应推满至 TargetScale 4.0x");
+
+        for (long ts = 1176; ts <= 1360; ts += 8)
+        {
+            var f = anim.Update(ts);
+            Assert(double.IsFinite(f.Scale) && f.Scale >= prevScale - 0.001 && f.Scale <= 4.005,
+                $"持续猛晃弹簧抬升必须平滑无跳变: ts={ts}, cur={f.Scale:F3}");
+            prevScale = f.Scale;
+        }
+        Assert(prevScale > 3.95, $"持续猛晃后弹簧应平滑追随收敛至接近 4.0x，实际={prevScale:F3}");
+    }
+
+    private static void C24_CalmAimingShortensHoldWithoutInterruptingShake()
+    {
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        long t = 1000;
+        foreach (int dx in new[] { 100, -100, 100, -100, 100 })
+        {
+            _ = detector.EvaluateMove(t, dx, 0, isCurrentlyActive: false);
+            t += 50;
+        }
+        long triggerAt = t - 50; // 1200
+
+        // 1. 刚折返后 40ms（模拟仍在晃动波峰）-> 绝不能误判为平稳瞄准
+        _ = detector.EvaluateMove(triggerAt + 40, 2, 0, isCurrentlyActive: true);
+        Assert(!detector.IsRecentMotionCalm(triggerAt + 40), "晃动折返后 140ms 内绝不能误判为平稳瞄准");
+
+        // 2. 停晃 150ms 后低速平稳单向滑向目标按钮（每 20ms 移 5px = 250 DIP/s）-> 准确识别平稳瞄准
+        long calmStart = triggerAt + 150;
+        for (int i = 0; i < 5; i++)
+        {
+            _ = detector.EvaluateMove(calmStart + i * 20, 5, 1, isCurrentlyActive: true);
+        }
+        Assert(detector.IsRecentMotionCalm(calmStart + 80), "停晃后低速单向瞄准移动应被识别为平稳瞄准");
+
+        // 3. 验证 NotifyCalmMotion 保护最短 160ms 可视时长，超过后将 HoldUntilMs 收缩至 now + 90ms
+        var anim = new CursorMagnifierAnimator { TargetScale = 4.0 };
+        anim.TriggerShake(2000, intensity: 1.0);
+        _ = anim.Update(2080); // Expanding (80ms < 160ms)
+        long origHold = anim.HoldUntilMs; // 2300
+        anim.NotifyCalmMotion(2080);
+        Assert(anim.HoldUntilMs == origHold, "未满最短可视时长时 NotifyCalmMotion 不得提前缩回");
+
+        _ = anim.Update(2180); // Holding (180ms >= 160ms)
+        anim.ExtendHold(2180, intensity: 1.0); // HoldUntilMs = 2480
+        anim.NotifyCalmMotion(2180);
+        Assert(anim.HoldUntilMs == 2180 + CursorMagnifierAnimator.CalmMotionGraceMs,
+            $"平稳瞄准应将保活期柔和收缩至 now+90ms，实际={anim.HoldUntilMs}");
+    }
+
+    private static void C25_RollbackLastConsumeAllowsImmediateTriggerAfterTransientHide()
+    {
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.High);
+        long t = 1000;
+        CursorShakeSample sample = default;
+        foreach (int dx in new[] { 90, -90, 90, -90 })
+        {
+            sample = detector.EvaluateMove(t, dx, 0, isCurrentlyActive: false);
+            t += 50;
+        }
+        Assert(sample.Event == CursorShakeEvent.Triggered && sample.Intensity >= 0.35, "前置条件：高灵敏晃动应触发且带有效强度");
+
+        // 模拟触发瞬间因打字隐藏指针（CURSOR_SHOWING==0）暂缓弹出并回滚消费标记
+        detector.RollbackLastConsume();
+
+        // 4ms 后指针显现，轻微继续移动 1px 必须立刻触发而无需重晃一整轮
+        var retrySample = detector.EvaluateMove(t, 1, 0, isCurrentlyActive: false);
+        Assert(retrySample.Event == CursorShakeEvent.Triggered, "RollbackLastConsume 后指针恢复显现的下一帧必须立即触发");
+
+        // 真正消费后，再微移 1px 绝不再二次触发
+        var afterAccept = detector.EvaluateMove(t + 4, 1, 0, isCurrentlyActive: false);
+        Assert(afterAccept.Event == CursorShakeEvent.None, "正式消费后微移绝不能二次触发");
+    }
+
+    private static void C26_ClickUpgradeDuringShrinkPreservesScaleAndOpacity()
+    {
+        var anim = new CursorMagnifierAnimator { TargetScale = 5.0 };
+        anim.TriggerShake(1000, intensity: 1.0);
+        _ = anim.Update(1200); // Holding @ 5.0x
+        long shrinkStart = anim.HoldUntilMs; // 1300
+
+        // 先推进到缩回尾段（t=185/220 ≈ 0.84，半透明）
+        var tailFrame = anim.Update(shrinkStart + 185);
+        Assert(tailFrame.Phase == CursorMagnifierPhase.Shrinking && tailFrame.Opacity < 0.6 && tailFrame.Opacity > 0.2,
+            $"前置条件：应处于缩回尾段半透明，实际 Opacity={tailFrame.Opacity:F3}");
+
+        // 在尾段点击快收，缩放不得回弹、透明度不得闪回 1.0
+        anim.TriggerClickShrink(shrinkStart + 185);
+        var upgraded0 = anim.Update(shrinkStart + 185);
+        AssertNear(upgraded0.Scale, tailFrame.Scale, "点击升级瞬间缩放必须精确连续", eps: 0.02);
+        AssertNear(upgraded0.Opacity, tailFrame.Opacity, "点击升级瞬间透明度绝不能闪回 1.0", eps: 0.02);
+
+        var upgradedMid = anim.Update(shrinkStart + 200);
+        Assert(upgradedMid.Scale <= upgraded0.Scale + 0.001 && upgradedMid.Opacity <= upgraded0.Opacity + 0.001,
+            "点击升级后缩放与透明度应单调继续收敛");
+    }
+
+    private static void C27_CalmAimingRejectsShortFastFlick()
+    {
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        long t = 1000;
+        foreach (int dx in new[] { 100, -100, 100, -100, 100 })
+        {
+            _ = detector.EvaluateMove(t, dx, 0, isCurrentlyActive: false);
+            t += 50;
+        }
+        long triggerAt = t - 50; // 1200
+
+        // 停晃 150ms 后突然 10ms 内猛滑 24px（真实速度 2400 DIP/s）-> 绝不能误判为平稳瞄准
+        long flickAt = triggerAt + 150;
+        _ = detector.EvaluateMove(flickAt, 12, 0, isCurrentlyActive: true);
+        _ = detector.EvaluateMove(flickAt + 10, 12, 0, isCurrentlyActive: true);
+        Assert(!detector.IsRecentMotionCalm(flickAt + 10), "短时高速起滑（2400 DIP/s）绝不能被误判为平稳瞄准");
+    }
+
+    private static void C28_HighPollingWithOrthogonalJitterKeepsBucketsBounded()
+    {
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool triggered = false;
+        long baseMs = 5000;
+
+        for (int seg = 0; seg < 5; seg++)
+        {
+            int dir = (seg % 2 == 0) ? 1 : -1;
+            for (int ms = 0; ms < 48; ms++)
+            {
+                long ts = baseMs + seg * 48 + ms;
+                for (int sub = 0; sub < 2; sub++)
+                {
+                    int dx = dir * ((ms < 4 && sub == 0) ? 2 : 1);
+                    int dy = ((ms + sub) % 2 == 0) ? 1 : -1; // 副轴持续 ±1px 传感器微颤
+                    if (detector.RecordMove(ts, dx, dy, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+                    {
+                        triggered = true;
+                    }
+                }
+            }
+        }
+
+        Assert(triggered, "副轴带 ±1px 微颤的高频鼠标晃动仍应精准触发");
+        Assert(detector.SampleBucketCount <= 120,
+            $"副轴 ±1px 微颤不得打碎 4ms 合桶，桶数应 <= 120，实际={detector.SampleBucketCount}");
+    }
+
+    private static void C29_AnchorSessionStartPreventsPopInWithoutBreakingReBounce()
+    {
+        // 1. 冷起会话延迟 45ms 后在渲染线程首帧重锚 -> 首帧必须仍从 1.0x 平滑启动
+        var anim = new CursorMagnifierAnimator { TargetScale = 5.0 };
+        anim.TriggerShake(1000, intensity: 1.0);
+        anim.AnchorSessionStart(1045);
+        var frame0 = anim.Update(1045);
+        Assert(frame0.Phase == CursorMagnifierPhase.Expanding, "重锚后首帧应处于 Expanding");
+        AssertNear(frame0.Scale, 1.0, "重锚后首帧必须从 1.0x 丝滑起跳，不得瞬移弹爆");
+
+        // 2. Shrinking 中途反向弹起（transitionStartScale > 1.0）-> 不得重置起始时间
+        _ = anim.Update(1245); // Holding
+        long shrinkAt = anim.HoldUntilMs; // 1345
+        var shrinkMid = anim.Update(shrinkAt + 60);
+        anim.TriggerShake(shrinkAt + 60, intensity: 1.0);
+        anim.AnchorSessionStart(shrinkAt + 95);
+        var bounceFrame = anim.Update(shrinkAt + 95);
+        Assert(bounceFrame.Scale > shrinkMid.Scale, "缩回反向弹起会话应保留原连续进度而非重锚停滞");
     }
 }
 #endif

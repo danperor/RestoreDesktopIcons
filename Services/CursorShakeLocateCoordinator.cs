@@ -5,13 +5,15 @@ using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Views;
 using Windows.Win32;
 using Windows.Win32.UI.WindowsAndMessaging;
-using WpfApplication = System.Windows.Application;
 
 namespace RestoreDesktopIcons.Services;
 
 /// <summary>
 /// 晃动鼠标放大定位光标总协调器（CursorShakeLocate Coordinator）：
-/// 协调 Raw Input 监听、纯算法晃动检测、透明穿透 WPF 浮层、五重自动避让与配置原子持久化。
+/// - Raw Input 运行在独立 AboveNormal STA 后台消息线程；
+/// - CursorMagnifierWindow 运行在另一条独立 AboveNormal STA 渲染线程并预先暖机（空闲态 0% CPU/GPU），
+///   彻底摆脱主 WPF UI 线程卡顿与冷启动延迟；
+/// - 协调纯算法晃动能量检测、连续弹簧放大、多屏同屏避让与配置持久化。
 /// </summary>
 [SupportedOSPlatform("windows6.0.6000")]
 public static class CursorShakeLocateCoordinator
@@ -21,17 +23,23 @@ public static class CursorShakeLocateCoordinator
     private const int VkMButton = 0x04;
     private const int FullscreenRecheckIntervalMs = 200;
 
+    private static readonly object StateLock = new();
+    private static readonly object OverlayLifecycleLock = new();
     private static readonly CursorShakeDetector Detector = new();
     private static readonly CursorMagnifierAnimator Animator = new();
 
     private static RawMouseInputWatcher? _watcher;
+    private static Thread? _overlayThread;
+    private static Dispatcher? _overlayDispatcher;
     private static CursorMagnifierWindow? _overlayWindow;
-    private static bool _isInitialized;
-    private static bool _isEnabled = true;
+    private static volatile bool _isInitialized;
+    private static volatile bool _isEnabled = true;
     private static CursorShakeSensitivity _sensitivity = CursorShakeSensitivity.Normal;
     private static double _magnificationScale = CursorMagnifierAnimator.DefaultScale;
     private static volatile bool _isSessionLockedOrSuspended;
+    private static volatile bool _isPrivacyCurtainActive;
     private static long _lastFullscreenCheckMs;
+    private static bool _shrinkCooldownArmed;
 
     /// <summary>
     /// 开关、灵敏度或放大倍数变更时触发（供主界面与托盘菜单实时刷新）。
@@ -63,7 +71,10 @@ public static class CursorShakeLocateCoordinator
                 return;
 
             _sensitivity = normalized;
-            Detector.Sensitivity = normalized;
+            lock (StateLock)
+            {
+                Detector.Sensitivity = normalized;
+            }
             SaveCurrentSettings();
             StateChanged?.Invoke();
             AppLogger.Info($"[CursorShake] 已切换灵敏度为: {normalized}");
@@ -80,7 +91,11 @@ public static class CursorShakeLocateCoordinator
                 return;
 
             _magnificationScale = clamped;
-            Animator.TargetScale = clamped;
+            lock (StateLock)
+            {
+                Animator.TargetScale = clamped;
+            }
+            RunOnOverlayThread(() => _overlayWindow?.SetTargetScaleHint(clamped));
             SaveCurrentSettings();
             StateChanged?.Invoke();
             AppLogger.Info($"[CursorShake] 已切换放大倍数为: {clamped:0.#}x");
@@ -101,9 +116,14 @@ public static class CursorShakeLocateCoordinator
             : CursorShakeSensitivity.Normal;
         _magnificationScale = CursorMagnifierAnimator.ClampScale(settings.CursorShakeMaxScale);
 
-        Detector.Sensitivity = _sensitivity;
-        Animator.TargetScale = _magnificationScale;
+        lock (StateLock)
+        {
+            Detector.Sensitivity = _sensitivity;
+            Animator.TargetScale = _magnificationScale;
+            _shrinkCooldownArmed = false;
+        }
         _isSessionLockedOrSuspended = IdleDetectionService.TryQueryIsSessionLocked() == true;
+        _isPrivacyCurtainActive = PrivacyCurtainService.IsActive;
 
         PrivacyCurtainService.ActiveStateChanged += OnPrivacyCurtainActiveStateChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
@@ -114,7 +134,7 @@ public static class CursorShakeLocateCoordinator
 
     public static void Shutdown()
     {
-        if (!_isInitialized && _watcher == null && _overlayWindow == null)
+        if (!_isInitialized && _watcher == null && _overlayThread == null)
             return;
 
         _isInitialized = false;
@@ -124,23 +144,27 @@ public static class CursorShakeLocateCoordinator
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
 
         StopWatcher();
-        DestroyOverlayWindow();
-        Detector.Reset();
-        Animator.HideImmediate();
+        DestroyOverlayThread();
+        lock (StateLock)
+        {
+            Detector.Reset();
+            Animator.HideImmediate();
+            _shrinkCooldownArmed = false;
+        }
     }
 
     private static void ApplyWatcherState()
     {
         if (_isEnabled && _isInitialized)
         {
+            EnsureOverlayThreadRunning();
             EnsureWatcherRunning();
             AppLogger.Info($"[CursorShake] 晃动放大定位光标已启用 (灵敏度={_sensitivity}, 倍数={_magnificationScale:0.#}x)");
         }
         else
         {
             StopWatcher();
-            HideOverlayImmediate(Environment.TickCount64, applyCooldown: false);
-            Detector.Reset();
+            HideOverlayImmediate(CursorShakeClock.GetNowMs(), applyCooldown: false);
             AppLogger.Info("[CursorShake] 晃动放大定位光标已停用，Raw Input 已注销");
         }
     }
@@ -163,144 +187,313 @@ public static class CursorShakeLocateCoordinator
         }
     }
 
-    private static void EnsureOverlayWindow()
+    private static void EnsureOverlayThreadRunning()
     {
-        if (_overlayWindow != null)
-            return;
+        lock (OverlayLifecycleLock)
+        {
+            if (_overlayThread is { IsAlive: true } && _overlayDispatcher != null && !_overlayDispatcher.HasShutdownStarted)
+                return;
 
-        _overlayWindow = new CursorMagnifierWindow();
-        _overlayWindow.EnsureInitialized();
+            var readyEvent = new ManualResetEventSlim(false);
+            double initialScale = _magnificationScale;
+
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    _overlayDispatcher = Dispatcher.CurrentDispatcher;
+                    var window = new CursorMagnifierWindow();
+                    window.EnsureInitialized();
+                    window.SetTargetScaleHint(initialScale);
+                    window.PrewarmSprites();
+                    _overlayWindow = window;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("[CursorShake] 初始化独立光标放大渲染线程失败", ex);
+                }
+                finally
+                {
+                    readyEvent.Set();
+                }
+
+                if (_overlayWindow == null)
+                    return;
+
+                try
+                {
+                    Dispatcher.Run();
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Debug($"[CursorShake] 光标放大渲染线程退出异常: {ex.Message}");
+                }
+                finally
+                {
+                    var window = _overlayWindow;
+                    _overlayWindow = null;
+                    window?.ForceClose();
+                }
+            })
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal,
+                Name = "CursorShakeOverlay_Thread"
+            };
+
+            thread.SetApartmentState(ApartmentState.STA);
+            _overlayThread = thread;
+            thread.Start();
+
+            if (readyEvent.Wait(2000))
+            {
+                readyEvent.Dispose();
+            }
+        }
     }
 
-    private static void DestroyOverlayWindow()
+    private static void DestroyOverlayThread()
     {
-        if (_overlayWindow == null)
-            return;
+        Thread? threadToJoin;
+        lock (OverlayLifecycleLock)
+        {
+            Dispatcher? dispatcher = _overlayDispatcher;
+            threadToJoin = _overlayThread;
+            _overlayDispatcher = null;
+            _overlayThread = null;
 
-        var window = _overlayWindow;
-        _overlayWindow = null;
-        window.ForceClose();
+            if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+            {
+                try
+                {
+                    dispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Debug($"[CursorShake] 关闭光标放大渲染线程异常: {ex.Message}");
+                }
+            }
+        }
+
+        if (threadToJoin != null && threadToJoin != Thread.CurrentThread && threadToJoin.IsAlive)
+        {
+            try
+            {
+                threadToJoin.Join(500);
+            }
+            catch { }
+        }
     }
 
     private static void OnRawMouseMove(long nowMs, int dx, int dy)
     {
-        if (!_isEnabled || _isSessionLockedOrSuspended || PrivacyCurtainService.IsActive)
+        if (!_isEnabled || _isSessionLockedOrSuspended || _isPrivacyCurtainActive)
             return;
 
-        // 避让 1 前置：鼠标按键按住期间（画图/拖拽/框选）直接丢弃样本，
-        // 防止拖拽来回移动攒满折返后，松开鼠标再微移 1px 误触发放大。
+        // 避让 1 前置：鼠标按键按住期间（画图/拖拽/框选）直接丢弃样本，防松手误触
         if (IsAnyMouseButtonPressed())
         {
-            Detector.DiscardSamples();
+            lock (StateLock)
+            {
+                Detector.DiscardSamples();
+            }
             return;
         }
 
-        CursorShakeEvent evt = Detector.RecordMove(nowMs, dx, dy, Animator.IsAcceptingKeepAlive);
-        if (evt == CursorShakeEvent.None)
-            return;
-
-        if (evt == CursorShakeEvent.KeepAlive)
+        CursorShakeSample sample;
+        lock (StateLock)
         {
-            Animator.ExtendHold(nowMs);
-            return;
+            sample = Detector.EvaluateMove(nowMs, dx, dy, Animator.IsAcceptingKeepAlive);
+            if (sample.Event == CursorShakeEvent.None)
+            {
+                if (Animator.IsAcceptingKeepAlive && Detector.IsRecentMotionCalm(nowMs))
+                {
+                    Animator.NotifyCalmMotion(nowMs);
+                }
+                return;
+            }
+
+            if (sample.Event == CursorShakeEvent.KeepAlive)
+            {
+                Animator.ExtendHold(nowMs, sample.Intensity);
+                return;
+            }
         }
 
-        // 其余避让（光标不可见 / 全屏应用 / 锁屏隐私遮罩）：拦截后顺手清空残留样本，防止切出后残留误触发
-        if (!CanTriggerMagnifier(out IntPtr hCursor))
+        // 锁外执行只读 Win32 避让检查
+        if (!CanTriggerMagnifier(out IntPtr hCursor, out bool shouldDiscardSamples))
         {
-            Detector.DiscardSamples();
+            lock (StateLock)
+            {
+                if (shouldDiscardSamples)
+                {
+                    Detector.DiscardSamples();
+                }
+                else
+                {
+                    // 瞬时光标隐藏（如 Windows 键入时自动隐藏指针尚未恢复）：回滚本次消费标记，下帧显现立即可触发
+                    Detector.RollbackLastConsume();
+                }
+            }
             return;
         }
 
-        Animator.TriggerShake(nowMs);
-        CursorMagnifierFrame firstFrame = Animator.Update(nowMs);
-        _lastFullscreenCheckMs = nowMs;
+        lock (StateLock)
+        {
+            if (!_isInitialized || !_isEnabled || _isSessionLockedOrSuspended || _isPrivacyCurtainActive ||
+                Detector.IsInCooldown(nowMs))
+            {
+                return;
+            }
 
-        EnsureOverlayWindow();
-        _overlayWindow?.BeginSession(OnRenderTick, firstFrame.Scale, firstFrame.Opacity, hCursor);
+            Animator.TriggerShake(nowMs, sample.Intensity);
+            _shrinkCooldownArmed = false;
+            _lastFullscreenCheckMs = nowMs;
+        }
+
+        RunOnOverlayThread(() => ActivateOverlayOnRenderThread(hCursor));
+    }
+
+    private static void ActivateOverlayOnRenderThread(IntPtr hCursor)
+    {
+        if (!_isInitialized || !_isEnabled || _isSessionLockedOrSuspended || _isPrivacyCurtainActive)
+            return;
+
+        CursorMagnifierFrame currentFrame;
+        long uiNowMs = CursorShakeClock.GetNowMs();
+        lock (StateLock)
+        {
+            if (!Animator.IsVisible)
+                return;
+
+            // 冷起会话重锚到渲染线程首帧时刻，保证从 1x 丝滑长出而非跨线程延迟后瞬移弹爆
+            Animator.AnchorSessionStart(uiNowMs);
+            currentFrame = Animator.Update(uiNowMs);
+            if (currentFrame.Phase == CursorMagnifierPhase.Hidden)
+            {
+                if (!_shrinkCooldownArmed)
+                {
+                    Detector.NotifyShrinkCompleted(uiNowMs);
+                    _shrinkCooldownArmed = true;
+                }
+                return;
+            }
+        }
+
+        _overlayWindow?.BeginSession(OnRenderTick, currentFrame.Scale, currentFrame.Opacity, hCursor);
     }
 
     private static void OnRawMouseButtonDown(long nowMs)
     {
-        // 避让 5：点击鼠标立即触发快速缩回（若已在常规缩回途中也会加速快收），
-        // 同时清空残留晃动样本并启动冷却，杜绝点击松手后微移 1px 二次弹起。
-        if (Animator.IsVisible)
+        lock (StateLock)
         {
-            Animator.TriggerClickShrink(nowMs);
-            Detector.NotifyShrinkCompleted(nowMs);
-        }
-        else
-        {
-            Detector.DiscardSamples();
+            if (Animator.IsVisible)
+            {
+                Animator.TriggerClickShrink(nowMs);
+                Detector.NotifyShrinkCompleted(nowMs);
+                _shrinkCooldownArmed = true;
+            }
+            else
+            {
+                Detector.DiscardSamples();
+            }
         }
     }
 
     private static void OnRenderTick(long nowMs)
     {
-        if (!_isEnabled || _isSessionLockedOrSuspended || PrivacyCurtainService.IsActive)
+        if (!_isEnabled || _isSessionLockedOrSuspended || _isPrivacyCurtainActive)
         {
             HideOverlayImmediate(nowMs, applyCooldown: false);
             return;
         }
 
-        bool wasAcceptingKeepAlive = Animator.IsAcceptingKeepAlive;
-
         bool cursorVisible = TryGetVisibleCursor(out IntPtr hCursor);
-        if (!cursorVisible && Animator.IsAcceptingKeepAlive)
+        bool shouldCheckFullscreen;
+        lock (StateLock)
         {
-            Animator.TriggerNormalShrink(nowMs);
-        }
-        else if (Animator.IsAcceptingKeepAlive && nowMs - _lastFullscreenCheckMs >= FullscreenRecheckIntervalMs)
-        {
-            _lastFullscreenCheckMs = nowMs;
-            if (DesktopLayoutProfileManager.IsForegroundFullscreenApp())
+            shouldCheckFullscreen = Animator.IsAcceptingKeepAlive && nowMs - _lastFullscreenCheckMs >= FullscreenRecheckIntervalMs;
+            if (shouldCheckFullscreen)
             {
-                Animator.TriggerNormalShrink(nowMs);
+                _lastFullscreenCheckMs = nowMs;
             }
         }
 
-        CursorMagnifierFrame frame = Animator.Update(nowMs);
-        if (frame.JustHidden || frame.Phase == CursorMagnifierPhase.Hidden)
+        bool cursorOnFullscreenMonitor = shouldCheckFullscreen && IsCursorOnFullscreenMonitor();
+
+        CursorMagnifierFrame frame;
+        bool shouldEndSession = false;
+        lock (StateLock)
+        {
+            bool wasAcceptingKeepAlive = Animator.IsAcceptingKeepAlive;
+            if ((!cursorVisible || cursorOnFullscreenMonitor) && wasAcceptingKeepAlive)
+            {
+                Animator.TriggerNormalShrink(nowMs);
+            }
+
+            frame = Animator.Update(nowMs);
+            if (frame.JustHidden || frame.Phase == CursorMagnifierPhase.Hidden)
+            {
+                if (!_shrinkCooldownArmed)
+                {
+                    Detector.NotifyShrinkCompleted(nowMs);
+                }
+                _shrinkCooldownArmed = false;
+                shouldEndSession = true;
+            }
+            else if (wasAcceptingKeepAlive && frame.Phase == CursorMagnifierPhase.Shrinking)
+            {
+                Detector.DiscardSamples();
+            }
+        }
+
+        if (shouldEndSession)
         {
             _overlayWindow?.EndSession();
-            Detector.NotifyShrinkCompleted(nowMs);
             return;
         }
 
-        // 从 Expanding/Holding 首次转入 Shrinking 时丢弃残留旧样本，避免停晃后单次反向移动借用旧折返反弹
-        if (wasAcceptingKeepAlive && frame.Phase == CursorMagnifierPhase.Shrinking)
-        {
-            Detector.DiscardSamples();
-        }
-
-        _overlayWindow?.UpdateFrame(frame.Scale, frame.Opacity, hCursor);
+        _overlayWindow?.UpdateFrame(frame.Scale, frame.Opacity, hCursor, nowMs);
     }
 
-    private static bool CanTriggerMagnifier(out IntPtr hCursor)
+    private static bool CanTriggerMagnifier(out IntPtr hCursor, out bool shouldDiscardSamples)
     {
         hCursor = IntPtr.Zero;
+        shouldDiscardSamples = true;
 
         // 1. 鼠标按键按住避让（画图、拖拽窗口、框选绝不误触发）
         if (IsAnyMouseButtonPressed())
             return false;
 
-        // 2. 系统光标不可见避让（FPS 视角锁定、打字自动隐藏指针）
+        // 2. 系统光标不可见避让（FPS 视角锁定、打字自动隐藏指针；瞬时隐藏不丢弃已攒晃动样本）
         if (!TryGetVisibleCursor(out hCursor))
+        {
+            shouldDiscardSamples = false;
             return false;
+        }
 
-        // 3. 全屏应用避让（全屏游戏 / 全屏视频）
-        if (DesktopLayoutProfileManager.IsForegroundFullscreenApp())
+        // 3. 多屏感知全屏应用避让（仅当光标处于前台全屏应用所在同一物理显示器时避让）
+        if (IsCursorOnFullscreenMonitor())
             return false;
 
         // 4. 隐私遮罩 / 锁屏 / 睡眠避让
         if (_isSessionLockedOrSuspended ||
-            PrivacyCurtainService.IsActive ||
+            _isPrivacyCurtainActive ||
             IdleDetectionService.TryQueryIsSessionLocked() == true)
         {
             return false;
         }
 
         return true;
+    }
+
+    private static bool IsCursorOnFullscreenMonitor()
+    {
+        if (PInvoke.GetCursorPos(out System.Drawing.Point pt))
+        {
+            return DesktopLayoutProfileManager.IsForegroundFullscreenAppAtPoint(pt.X, pt.Y);
+        }
+        return DesktopLayoutProfileManager.IsForegroundFullscreenApp();
     }
 
     private static bool IsAnyMouseButtonPressed() =>
@@ -324,24 +517,29 @@ public static class CursorShakeLocateCoordinator
 
     private static void HideOverlayImmediate(long nowMs, bool applyCooldown = true)
     {
-        Animator.HideImmediate();
-        _overlayWindow?.EndSession();
-        if (applyCooldown)
+        lock (StateLock)
         {
-            Detector.NotifyShrinkCompleted(nowMs);
+            Animator.HideImmediate();
+            if (applyCooldown)
+            {
+                Detector.NotifyShrinkCompleted(nowMs);
+            }
+            else
+            {
+                Detector.Reset();
+            }
+            _shrinkCooldownArmed = false;
         }
-        else
-        {
-            Detector.Reset();
-        }
+        RunOnOverlayThread(() => _overlayWindow?.EndSession());
     }
 
     private static void OnPrivacyCurtainActiveStateChanged(bool isActive)
     {
+        _isPrivacyCurtainActive = isActive;
         if (!isActive)
             return;
 
-        RunOnUiThread(() => HideOverlayImmediate(Environment.TickCount64, applyCooldown: false));
+        HideOverlayImmediate(CursorShakeClock.GetNowMs(), applyCooldown: false);
     }
 
     private static void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
@@ -349,12 +547,16 @@ public static class CursorShakeLocateCoordinator
         if (e.Reason == SessionSwitchReason.SessionLock)
         {
             _isSessionLockedOrSuspended = true;
-            RunOnUiThread(() => HideOverlayImmediate(Environment.TickCount64, applyCooldown: false));
+            HideOverlayImmediate(CursorShakeClock.GetNowMs(), applyCooldown: false);
         }
         else if (e.Reason == SessionSwitchReason.SessionUnlock)
         {
             _isSessionLockedOrSuspended = false;
-            RunOnUiThread(() => Detector.Reset());
+            lock (StateLock)
+            {
+                Detector.Reset();
+                _shrinkCooldownArmed = false;
+            }
         }
     }
 
@@ -363,18 +565,27 @@ public static class CursorShakeLocateCoordinator
         if (e.Mode == PowerModes.Suspend)
         {
             _isSessionLockedOrSuspended = true;
-            RunOnUiThread(() => HideOverlayImmediate(Environment.TickCount64, applyCooldown: false));
+            HideOverlayImmediate(CursorShakeClock.GetNowMs(), applyCooldown: false);
         }
         else if (e.Mode == PowerModes.Resume)
         {
             _isSessionLockedOrSuspended = IdleDetectionService.TryQueryIsSessionLocked() == true;
-            RunOnUiThread(() => Detector.Reset());
+            lock (StateLock)
+            {
+                Detector.Reset();
+                _shrinkCooldownArmed = false;
+            }
         }
     }
 
-    private static void RunOnUiThread(Action action)
+    private static void RunOnOverlayThread(Action action)
     {
-        Dispatcher? dispatcher = WpfApplication.Current?.Dispatcher;
+        Dispatcher? dispatcher;
+        lock (OverlayLifecycleLock)
+        {
+            dispatcher = _overlayDispatcher;
+        }
+
         if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
             return;
 
@@ -384,7 +595,7 @@ public static class CursorShakeLocateCoordinator
         }
         else
         {
-            dispatcher.InvokeAsync(action);
+            dispatcher.BeginInvoke(DispatcherPriority.Send, action);
         }
     }
 
