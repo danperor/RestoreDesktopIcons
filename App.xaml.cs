@@ -142,6 +142,30 @@ public partial class App : System.Windows.Application
                 Shutdown(shakeFailed == 0 ? 0 : 1);
                 return;
             }
+
+            if (firstArg is "test-explorer-popup" or "--test-explorer-popup")
+            {
+                if (!Console.IsOutputRedirected)
+                {
+                    PInvoke.AttachConsole(PInvoke.ATTACH_PARENT_PROCESS);
+                }
+                try
+                {
+                    Console.OutputEncoding = System.Text.Encoding.UTF8;
+                    var stdOut = new StreamWriter(Console.OpenStandardOutput(), System.Text.Encoding.UTF8) { AutoFlush = true };
+                    Console.SetOut(stdOut);
+                }
+                catch { }
+
+                var (popupPassed, popupFailed, popupReport) = Tests.ExplorerPopupGuardTrackerTests.RunAll();
+                Console.WriteLine(popupReport);
+                if (cmdArgs.Length > 2 && !string.IsNullOrWhiteSpace(cmdArgs[2]))
+                {
+                    try { File.WriteAllText(cmdArgs[2], popupReport, System.Text.Encoding.UTF8); } catch { }
+                }
+                Shutdown(popupFailed == 0 ? 0 : 1);
+                return;
+            }
 #endif
 
             if (firstArg is "--minimized" or "-min" or "/min")
@@ -411,6 +435,7 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         var settings = LayoutStorageService.LoadSettings();
         AutoHideCoordinator.Initialize(settings);
         CursorShakeLocateCoordinator.Initialize(settings);
+        ExplorerPopupGuardService.Initialize(settings);
         DesktopLayoutProfileManager.Initialize(settings);
         SmartLockService.Initialize(settings);
         DesktopAlarmHost.Initialize();
@@ -435,6 +460,7 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
             _guardIndicatorSupervisor?.Shutdown();
             FloatingWidgetHostCoordinator.ShutdownAll();
             CursorShakeLocateCoordinator.Shutdown();
+            ExplorerPopupGuardService.Shutdown();
             DesktopLayoutProfileManager.Shutdown();
             SmartLockService.Shutdown();
             RepaymentReminderService.Shutdown();

@@ -135,4 +135,13 @@ public class AppSettingsModel
 
     /// <summary>晃动鼠标放大定位光标最大放大倍数（支持 3x / 4x / 5x，默认 4.0）</summary>
     public double CursorShakeMaxScale { get; set; } = 4.0;
+
+    /// <summary>是否开启 Windows 11 资源管理器异常弹窗（PopupWindowSiteBridge）后台自动监控与静默恢复（默认 true）</summary>
+    public bool ExplorerPopupGuardEnabled { get; set; } = true;
+
+    /// <summary>触发自动/手动恢复或盲区诊断时，是否保存全虚拟屏取证截图（默认 true）</summary>
+    public bool ExplorerPopupEvidenceCaptureEnabled { get; set; } = true;
+
+    /// <summary>取证截图最大保留张数，超出后自动按时间清理最旧截图（默认 10 张）</summary>
+    public int ExplorerPopupEvidenceMaxCount { get; set; } = 10;
 }

@@ -364,6 +364,36 @@
                     </Button>
                 </Border>
 
+                <!-- 模块卡片 5：资源管理器点击守护 -->
+                <Border Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="11,10" Margin="0,0,0,8">
+                    <Button Style="{StaticResource SidebarCardActionButtonStyle}"
+                            Click="BtnOpenExplorerPopupGuard_Click"
+                            ToolTip="点击打开「资源管理器点击守护」异常弹窗监控、一键恢复与盲区诊断窗口">
+                        <StackPanel>
+                            <DockPanel LastChildFill="False">
+                                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                                    <TextBlock Text="🔧" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="资源管理器点击守护" FontSize="12.5" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock DockPanel.Dock="Right" Text="管理 ›" FontSize="11" FontWeight="SemiBold" Foreground="#2563EB" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock Text="{Binding ExplorerPopupGuardSummary}" FontSize="11" Margin="0,6,0,0" TextTrimming="CharacterEllipsis">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="#64748B"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsExplorerPopupGuardEnabled}" Value="True">
+                                                <Setter Property="Foreground" Value="#15803D"/>
+                                                <Setter Property="FontWeight" Value="Medium"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </StackPanel>
+                    </Button>
+                </Border>
+
                 <TextBlock Text="桌面轻增强"
                            FontSize="11"
                            FontWeight="SemiBold"

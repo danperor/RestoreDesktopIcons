@@ -9,6 +9,7 @@ public partial class MainWindow : Window
 {
     private bool _isExplicitExit;
     private DesktopLayoutConfigWindow? _desktopLayoutWindow;
+    private ExplorerPopupGuardConfigWindow? _explorerPopupGuardWindow;
 
     public MainWindow()
     {
@@ -90,6 +91,17 @@ public partial class MainWindow : Window
             _desktopLayoutWindow = null;
         }
 
+        if (_explorerPopupGuardWindow != null)
+        {
+            try { _explorerPopupGuardWindow.Close(); } catch { }
+            _explorerPopupGuardWindow = null;
+        }
+
+        if (DataContext is MainViewModel vm)
+        {
+            vm.DetachExternalEvents();
+        }
+
         EmergencyRecoveryService.RestoreDesktopIconsIfHidden("主窗口销毁退出");
         EmergencyRecoveryService.MarkCleanExit();
         base.OnClosed(e);
@@ -156,5 +168,35 @@ public partial class MainWindow : Window
     private void BtnQuickAddTodo_Click(object sender, RoutedEventArgs e)
     {
         TodoReminderService.OpenQuickAddWindow();
+    }
+
+    private void BtnOpenExplorerPopupGuard_Click(object sender, RoutedEventArgs e)
+    {
+        if (_explorerPopupGuardWindow == null)
+        {
+            _explorerPopupGuardWindow = new ExplorerPopupGuardConfigWindow();
+            if (IsVisible)
+            {
+                _explorerPopupGuardWindow.Owner = this;
+                _explorerPopupGuardWindow.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                _explorerPopupGuardWindow.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            }
+
+            _explorerPopupGuardWindow.Closed += (_, _) => _explorerPopupGuardWindow = null;
+            _explorerPopupGuardWindow.Show();
+        }
+        else
+        {
+            if (_explorerPopupGuardWindow.WindowState == WindowState.Minimized)
+                _explorerPopupGuardWindow.WindowState = WindowState.Normal;
+            _explorerPopupGuardWindow.Show();
+            _explorerPopupGuardWindow.Activate();
+            _explorerPopupGuardWindow.Topmost = true;
+            _explorerPopupGuardWindow.Topmost = false;
+            _explorerPopupGuardWindow.Focus();
+        }
     }
 }

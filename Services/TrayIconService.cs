@@ -534,6 +534,7 @@ public static class TrayIconService
 
         DesktopInteractionHook.Stop();
         CursorShakeLocateCoordinator.Shutdown();
+        ExplorerPopupGuardService.Shutdown();
         DesktopLayoutProfileManager.Shutdown();
         FloatingWidgetHostCoordinator.ShutdownAll();
         SmartLockService.Shutdown();

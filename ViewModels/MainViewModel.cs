@@ -21,6 +21,7 @@ public class MainViewModel : ViewModelBase
     private string _statusMessage = "就绪";
     private string _clampedNotice = string.Empty;
     private readonly DispatcherTimer _statusTimer;
+    private readonly Action _explorerPopupStatusChangedHandler;
 
     public ObservableCollection<LayoutSnapshotModel> Snapshots { get; } = [];
 
@@ -331,6 +332,23 @@ public class MainViewModel : ViewModelBase
 
     public bool HasDueTodos => TodoReminderService.GetDueCount() > 0;
 
+    public bool IsExplorerPopupGuardEnabled => ExplorerPopupGuardService.GetRuntimeStatus().IsMonitoringEnabled;
+
+    public string ExplorerPopupGuardSummary
+    {
+        get
+        {
+            var status = ExplorerPopupGuardService.GetRuntimeStatus();
+            if (!status.IsMonitoringEnabled)
+                return "已停用 · 点此开启或手动修复";
+
+            int totalRecovered = status.AutoRecoveredCount + status.ManualRecoveredCount;
+            return totalRecovered > 0
+                ? $"自动守护中 · 本次已修复 {totalRecovered} 次"
+                : "自动守护中 · 静默防点击盲区";
+        }
+    }
+
     public string TodoGuardSummary
     {
         get
@@ -578,6 +596,16 @@ public class MainViewModel : ViewModelBase
             });
         };
 
+        _explorerPopupStatusChangedHandler = () =>
+        {
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+            {
+                dispatcher.InvokeAsync(RefreshExplorerPopupGuardStatus);
+            }
+        };
+        ExplorerPopupGuardService.StatusChanged += _explorerPopupStatusChangedHandler;
+
         DesktopIconVisibilityService.VisibilityChanged += (visible) =>
         {
             System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
@@ -634,9 +662,21 @@ public class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(CreditGuardSummary));
         OnPropertyChanged(nameof(TodoGuardSummary));
         OnPropertyChanged(nameof(HasDueTodos));
+        RefreshExplorerPopupGuardStatus();
         OnPropertyChanged(nameof(CanUndoLastRestore));
         (UndoLastRestoreCommand as RelayCommand)?.RaiseCanExecuteChanged();
         RefreshStatus();
+    }
+
+    public void RefreshExplorerPopupGuardStatus()
+    {
+        OnPropertyChanged(nameof(IsExplorerPopupGuardEnabled));
+        OnPropertyChanged(nameof(ExplorerPopupGuardSummary));
+    }
+
+    public void DetachExternalEvents()
+    {
+        ExplorerPopupGuardService.StatusChanged -= _explorerPopupStatusChangedHandler;
     }
 
     public void RefreshStatus()

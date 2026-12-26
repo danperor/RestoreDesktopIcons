@@ -136,3 +136,8 @@ HBITMAP
 GetWindowLongPtr
 SetWindowLongPtr
 MONITORINFO
+GetWindowThreadProcessId
+GetWindow
+GetWindowText
+GetWindowTextLength
+DwmGetWindowAttribute
