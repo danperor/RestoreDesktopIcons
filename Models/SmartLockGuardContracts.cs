@@ -29,6 +29,7 @@ public sealed class SmartLockGuardStatus
     public bool SelfCheckPassed { get; set; }
     public string? DegradedReason { get; set; }
     public bool ExplicitShutdown { get; set; }
+    public bool IsAttentionVerifying { get; set; }
 }
 
 public sealed class SmartLockGuardCommand

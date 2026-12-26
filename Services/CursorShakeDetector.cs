@@ -29,35 +29,35 @@ public readonly record struct CursorShakeParameters(
 {
     public static CursorShakeParameters ForSensitivity(CursorShakeSensitivity sensitivity) => sensitivity switch
     {
-        // 高灵敏：3 次折返（4 段），520ms 窗兼容真实连续采样，140ms 停顿断链防慢速分段办公误触
+        // 高灵敏：3 次折返（4 段），560ms 窗兼容真实连续采样，140ms 停顿断链防慢速分段办公误触
         CursorShakeSensitivity.High => new CursorShakeParameters(
-            WindowMs: 520,
+            WindowMs: 560,
             RequiredReversals: 3,
-            MinSegmentDistance: 32,
-            MinOscillationDistance: 260,
-            MinTotalDistance: 280,
+            MinSegmentDistance: 30,
+            MinOscillationDistance: 240,
+            MinTotalDistance: 260,
             MinOscillationSpeed: 950,
             MaxGapMs: 140),
 
-        // 低灵敏：5 次折返（6 段），760ms 窗符合自然大幅甩动，高幅度与速度门槛强防误触
+        // 低灵敏：5 次折返（6 段），820ms 窗符合自然大幅甩动，高幅度与速度门槛强防误触
         CursorShakeSensitivity.Low => new CursorShakeParameters(
-            WindowMs: 760,
+            WindowMs: 820,
             RequiredReversals: 5,
-            MinSegmentDistance: 48,
-            MinOscillationDistance: 500,
-            MinTotalDistance: 560,
-            MinOscillationSpeed: 1100,
-            MaxGapMs: 190),
+            MinSegmentDistance: 46,
+            MinOscillationDistance: 480,
+            MinTotalDistance: 540,
+            MinOscillationSpeed: 1080,
+            MaxGapMs: 195),
 
-        // 标准（推荐默认）：4 次折返（5 段），640ms 窗确保 110~125ms/段自然手速稳定触发
+        // 标准（推荐默认）：4 次折返（5 段），700ms 窗确保自然手速稳定触发
         _ => new CursorShakeParameters(
-            WindowMs: 640,
+            WindowMs: 700,
             RequiredReversals: 4,
-            MinSegmentDistance: 38,
-            MinOscillationDistance: 340,
-            MinTotalDistance: 400,
-            MinOscillationSpeed: 1000,
-            MaxGapMs: 170)
+            MinSegmentDistance: 36,
+            MinOscillationDistance: 300,
+            MinTotalDistance: 360,
+            MinOscillationSpeed: 980,
+            MaxGapMs: 175)
     };
 }
 
@@ -138,27 +138,31 @@ public sealed class CursorDeltaCalibrator
     private const double MinLinearityRatio = 0.85;
     private const double MinScreenDipForCalibration = 10.0;
     private const double MinDirectionCosine = 0.80;
+    private const double MinRawSpeedForCalibration = 600.0;
+    private const double MinScreenDipSpeedForCalibration = 250.0;
+    private const int DefaultDpiBucket = 100;
 
-    private double _gain = 1.0;
-    private bool _hasCalibrated;
+    private readonly Dictionary<int, (double Gain, bool HasCalibrated)> _gainByDpiBucket = new();
+    private int _activeDpiBucket = DefaultDpiBucket;
     private long _windowStartMs = long.MinValue;
     private int _startCursorPhysX;
     private int _startCursorPhysY;
     private double _startDpiScaleX = 1.0;
     private double _startDpiScaleY = 1.0;
+    private bool _startNearMonitorEdge;
     private double _accumRawDx;
     private double _accumRawDy;
     private double _accumRawPath;
     private double _remX;
     private double _remY;
 
-    public double CurrentGain => _gain;
-    public bool HasCalibrated => _hasCalibrated;
+    public double CurrentGain => GetActiveBucketState().Gain;
+    public bool HasCalibrated => GetActiveBucketState().HasCalibrated;
 
     public void Reset()
     {
-        _gain = 1.0;
-        _hasCalibrated = false;
+        _gainByDpiBucket.Clear();
+        _activeDpiBucket = DefaultDpiBucket;
         ResetWindow();
         _remX = 0.0;
         _remY = 0.0;
@@ -172,7 +176,7 @@ public sealed class CursorDeltaCalibrator
     }
 
     /// <summary>
-    /// 必须先于 ObserveScreenSample 调用：使用当前校准增益将单帧原始位移换算为屏幕逻辑 DIP（保留小数残差防吞帧）。
+    /// 必须先于 ObserveScreenSample 调用：使用当前活动 DPI 桶的校准增益将单帧原始位移换算为屏幕逻辑 DIP（保留小数残差防吞帧）。
     /// </summary>
     public (int NormDx, int NormDy) NormalizeRawDelta(int rawDx, int rawDy)
     {
@@ -186,8 +190,9 @@ public sealed class CursorDeltaCalibrator
             _accumRawPath += double.Hypot(rawDx, rawDy);
         }
 
-        double scaledX = rawDx * _gain + _remX;
-        double scaledY = rawDy * _gain + _remY;
+        double currentGain = CurrentGain;
+        double scaledX = rawDx * currentGain + _remX;
+        double scaledY = rawDy * currentGain + _remY;
         int outX = (int)Math.Truncate(scaledX);
         int outY = (int)Math.Truncate(scaledY);
         _remX = scaledX - outX;
@@ -196,30 +201,45 @@ public sealed class CursorDeltaCalibrator
     }
 
     /// <summary>
-    /// 后于 NormalizeRawDelta 调用（约每 40ms 一次），校验本段移动质量后平滑更新 Raw -> DIP 增益。
+    /// 后于 NormalizeRawDelta 调用（约每 40ms 一次），在高速、同屏非贴边、直线且方向一致时按 DPI 分桶平滑更新 Raw -> DIP 增益。
     /// </summary>
-    public void ObserveScreenSample(long nowMs, int cursorPhysX, int cursorPhysY, double dpiScaleX, double dpiScaleY)
+    public void ObserveScreenSample(
+        long nowMs,
+        int cursorPhysX,
+        int cursorPhysY,
+        double dpiScaleX,
+        double dpiScaleY,
+        bool isNearMonitorEdge = false)
     {
         double sx = dpiScaleX > 0.1 && double.IsFinite(dpiScaleX) ? dpiScaleX : 1.0;
         double sy = dpiScaleY > 0.1 && double.IsFinite(dpiScaleY) ? dpiScaleY : 1.0;
+        int bucket = ComputeDpiBucket(sx, sy);
+        _activeDpiBucket = bucket;
 
         if (_windowStartMs == long.MinValue)
         {
-            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy, isNearMonitorEdge);
             return;
         }
 
         long elapsed = nowMs - _windowStartMs;
         if (elapsed < 0 || elapsed > CalibrationWindowMaxMs)
         {
-            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy, isNearMonitorEdge);
             return;
         }
 
-        // 跨不同 DPI 缩放的显示器接缝时丢弃本窗，防止换算失真
+        // 跨不同 DPI 缩放的显示器接缝时丢弃本窗，防止换算失真（活动桶已切换为当前屏幕）
         if (Math.Abs(sx - _startDpiScaleX) > 0.01 || Math.Abs(sy - _startDpiScaleY) > 0.01)
         {
-            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy, isNearMonitorEdge);
+            return;
+        }
+
+        // 贴边半截断保护：起点或终点靠近显示器边缘时绝不学习，防止顶边截断拉低增益
+        if (_startNearMonitorEdge || isNearMonitorEdge)
+        {
+            StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy, isNearMonitorEdge);
             return;
         }
 
@@ -233,8 +253,14 @@ public sealed class CursorDeltaCalibrator
             double screenDipY = (cursorPhysY - _startCursorPhysY) / sy;
             double screenDistDip = double.Hypot(screenDipX, screenDipY);
 
-            // 光标未顶边才更新增益
-            if (screenDistDip >= MinScreenDipForCalibration)
+            // 光标未顶边且达到有效移动速度才更新增益（隔离慢速 EPP 办公瞄准对增益的拉塌）
+            long effectiveElapsedMs = Math.Max(elapsed, 16);
+            double rawSpeedPerSec = netRaw * 1000.0 / effectiveElapsedMs;
+            double screenSpeedDipPerSec = screenDistDip * 1000.0 / effectiveElapsedMs;
+
+            if (screenDistDip >= MinScreenDipForCalibration &&
+                rawSpeedPerSec >= MinRawSpeedForCalibration &&
+                screenSpeedDipPerSec >= MinScreenDipSpeedForCalibration)
             {
                 double cosAlign = (screenDipX * _accumRawDx + screenDipY * _accumRawDy) / (screenDistDip * netRaw);
                 double rawRatio = screenDistDip / netRaw;
@@ -245,24 +271,32 @@ public sealed class CursorDeltaCalibrator
                     rawRatio <= MaxAcceptedRawRatio)
                 {
                     double observed = Math.Clamp(rawRatio, MinGain, MaxGain);
-                    _gain = _hasCalibrated
-                        ? (_gain * 0.80 + observed * 0.20)
-                        : (_gain * 0.50 + observed * 0.50);
-                    _hasCalibrated = true;
+                    var (prevGain, prevCalibrated) = GetActiveBucketState();
+                    double nextGain = prevCalibrated
+                        ? (prevGain * 0.80 + observed * 0.20)
+                        : (prevGain * 0.50 + observed * 0.50);
+                    _gainByDpiBucket[bucket] = (nextGain, true);
                 }
             }
         }
 
-        StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy);
+        StartWindow(nowMs, cursorPhysX, cursorPhysY, sx, sy, isNearMonitorEdge);
     }
 
-    private void StartWindow(long nowMs, int cursorPhysX, int cursorPhysY, double sx, double sy)
+    private static int ComputeDpiBucket(double sx, double sy) =>
+        Math.Clamp((int)Math.Round(Math.Max(sx, sy) * 100.0), 50, 500);
+
+    private (double Gain, bool HasCalibrated) GetActiveBucketState() =>
+        _gainByDpiBucket.TryGetValue(_activeDpiBucket, out var state) ? state : (1.0, false);
+
+    private void StartWindow(long nowMs, int cursorPhysX, int cursorPhysY, double sx, double sy, bool isNearMonitorEdge)
     {
         _windowStartMs = nowMs;
         _startCursorPhysX = cursorPhysX;
         _startCursorPhysY = cursorPhysY;
         _startDpiScaleX = sx;
         _startDpiScaleY = sy;
+        _startNearMonitorEdge = isNearMonitorEdge;
         _accumRawDx = 0.0;
         _accumRawDy = 0.0;
         _accumRawPath = 0.0;
@@ -271,6 +305,7 @@ public sealed class CursorDeltaCalibrator
     private void ResetWindow()
     {
         _windowStartMs = long.MinValue;
+        _startNearMonitorEdge = false;
         _accumRawDx = 0.0;
         _accumRawDy = 0.0;
         _accumRawPath = 0.0;

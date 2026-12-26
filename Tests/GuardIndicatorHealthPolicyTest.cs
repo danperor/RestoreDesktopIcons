@@ -52,7 +52,8 @@ internal static class GuardIndicatorHealthPolicyTest
             ("H11_心跳与主循环新鲜度边界值精确判定", H11_FreshnessBoundaries),
             ("H12_快照缩减_显式退出_无效PID_乱序旧快照_主进程切换", H12_SnapshotReductionRules),
             ("H13_暂停倒计时环比例_满环半环归零与异常钳制", H13_PauseCountdownProgressRing),
-            ("H14_视觉语义映射_7状态颜色符号外环与微胶囊触发策略", H14_VisualPolicyAndCapsuleToast)
+            ("H14_视觉语义映射_7状态颜色符号外环与微胶囊触发策略", H14_VisualPolicyAndCapsuleToast),
+            ("H15_静默复核盾牌翻转策略_仅Guarding且AttentionVerifying生效且不改绿不弹微胶囊", H15_ShieldFlipPolicyOnlyActiveInGuardingWithAttentionVerifying)
         };
 
         int passed = 0;
@@ -361,6 +362,50 @@ internal static class GuardIndicatorHealthPolicyTest
             "用户修改暂停时长时应重新触发微胶囊提示");
         Assert(GuardIndicatorVisualPolicy.GetCapsuleDuration(SmartLockGuardVisualState.Failed) > GuardIndicatorVisualPolicy.GetCapsuleDuration(SmartLockGuardVisualState.Guarding),
             "保护失效提示停留时长应长于常规状态");
+    }
+
+    private static void H15_ShieldFlipPolicyOnlyActiveInGuardingWithAttentionVerifying()
+    {
+        var attentionStatus = HealthyStatus(SmartLockProtectionState.Guarding);
+        attentionStatus.IsAttentionVerifying = true;
+
+        var normalStatus = HealthyStatus(SmartLockProtectionState.Guarding);
+        normalStatus.IsAttentionVerifying = false;
+
+        Assert(GuardIndicatorVisualPolicy.ShouldAnimateShieldFlip(SmartLockGuardVisualState.Guarding, attentionStatus),
+            "仅 Guarding 且 IsAttentionVerifying=true 时必须启用盾牌翻转动画");
+        Assert(!GuardIndicatorVisualPolicy.ShouldAnimateShieldFlip(SmartLockGuardVisualState.Guarding, normalStatus),
+            "IsAttentionVerifying=false 时绝不翻转盾牌");
+        Assert(!GuardIndicatorVisualPolicy.ShouldAnimateShieldFlip(SmartLockGuardVisualState.Guarding, null),
+            "空状态快照绝不翻转盾牌");
+
+        SmartLockGuardVisualState[] nonGuardingStates =
+        [
+            SmartLockGuardVisualState.Starting,
+            SmartLockGuardVisualState.Paused,
+            SmartLockGuardVisualState.Recovering,
+            SmartLockGuardVisualState.Degraded,
+            SmartLockGuardVisualState.Failed,
+            SmartLockGuardVisualState.Unknown
+        ];
+        foreach (var state in nonGuardingStates)
+        {
+            Assert(!GuardIndicatorVisualPolicy.ShouldAnimateShieldFlip(state, attentionStatus),
+                $"非 Guarding 状态 ({state}) 即使携带 IsAttentionVerifying=true 也绝不得启用翻转动画");
+        }
+
+        // 严禁改变 Guarding 的绿色视觉语义或触发微胶囊
+        var guardingSpec = GuardIndicatorVisualPolicy.GetVisualSpec(SmartLockGuardVisualState.Guarding);
+        Assert(guardingSpec.ShieldFillHex.Contains("22C55E", StringComparison.OrdinalIgnoreCase) &&
+               guardingSpec.Glyph == GuardShieldGlyph.Checkmark,
+            "静默复核提示不得改变 Guarding 的绿色盾牌与对勾视觉语义");
+        Assert(!GuardIndicatorVisualPolicy.ShouldTriggerCapsuleToast(
+                hasPreviousState: true,
+                previousState: SmartLockGuardVisualState.Guarding,
+                currentState: SmartLockGuardVisualState.Guarding,
+                previousPauseUntilUtc: null,
+                currentPauseUntilUtc: null),
+            "Guarding 期间开启/关闭盾牌翻转不得触发微胶囊弹窗");
     }
 }
 #endif

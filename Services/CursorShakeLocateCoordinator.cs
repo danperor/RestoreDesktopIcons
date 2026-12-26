@@ -1,9 +1,11 @@
 using System.Runtime.Versioning;
+using System.Threading;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using RestoreDesktopIcons.Models;
 using RestoreDesktopIcons.Views;
 using Windows.Win32;
+using Windows.Win32.Foundation;
 using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace RestoreDesktopIcons.Services;
@@ -22,6 +24,8 @@ public static class CursorShakeLocateCoordinator
     private const int VkRButton = 0x02;
     private const int VkMButton = 0x04;
     private const int FullscreenRecheckIntervalMs = 200;
+    private const long SessionLockSelfHealIntervalMs = 1000;
+    private const long SuppressLogIntervalMs = 2000;
 
     private static readonly object StateLock = new();
     private static readonly object OverlayLifecycleLock = new();
@@ -39,6 +43,8 @@ public static class CursorShakeLocateCoordinator
     private static volatile bool _isSessionLockedOrSuspended;
     private static volatile bool _isPrivacyCurtainActive;
     private static long _lastFullscreenCheckMs;
+    private static long _lastSessionLockSelfHealMs = long.MinValue;
+    private static long _lastSuppressLogMs = long.MinValue;
     private static bool _shrinkCooldownArmed;
 
     /// <summary>
@@ -145,6 +151,8 @@ public static class CursorShakeLocateCoordinator
 
         StopWatcher();
         DestroyOverlayThread();
+        Interlocked.Exchange(ref _lastSessionLockSelfHealMs, long.MinValue);
+        Interlocked.Exchange(ref _lastSuppressLogMs, long.MinValue);
         lock (StateLock)
         {
             Detector.Reset();
@@ -287,8 +295,32 @@ public static class CursorShakeLocateCoordinator
 
     private static void OnRawMouseMove(long nowMs, int dx, int dy)
     {
-        if (!_isEnabled || _isSessionLockedOrSuspended || _isPrivacyCurtainActive)
+        if (!_isEnabled || _isPrivacyCurtainActive)
             return;
+
+        // 锁屏/睡眠标志自愈：若 SystemEvents.SessionUnlock 漏发，每 1000ms 最多查一次实时会话锁屏态并自动恢复
+        if (_isSessionLockedOrSuspended)
+        {
+            long lastHealMs = Interlocked.Read(ref _lastSessionLockSelfHealMs);
+            if (lastHealMs != long.MinValue && nowMs - lastHealMs < SessionLockSelfHealIntervalMs)
+                return;
+
+            Interlocked.Exchange(ref _lastSessionLockSelfHealMs, nowMs);
+            if (IdleDetectionService.TryQueryIsSessionLocked() == false)
+            {
+                _isSessionLockedOrSuspended = false;
+                lock (StateLock)
+                {
+                    Detector.Reset();
+                    _shrinkCooldownArmed = false;
+                }
+                AppLogger.Info("[CursorShake] 检测到会话已解锁但漏发 SessionUnlock，已自动自愈恢复晃动定位");
+            }
+            else
+            {
+                return;
+            }
+        }
 
         // 避让 1 前置：鼠标按键按住期间（画图/拖拽/框选）直接丢弃样本，防松手误触
         if (IsAnyMouseButtonPressed())
@@ -321,8 +353,9 @@ public static class CursorShakeLocateCoordinator
         }
 
         // 锁外执行只读 Win32 避让检查
-        if (!CanTriggerMagnifier(out IntPtr hCursor, out bool shouldDiscardSamples))
+        if (!CanTriggerMagnifier(out IntPtr hCursor, out bool shouldDiscardSamples, out string suppressReason))
         {
+            LogTriggerSuppressedRateLimited(nowMs, suppressReason);
             lock (StateLock)
             {
                 if (shouldDiscardSamples)
@@ -335,6 +368,24 @@ public static class CursorShakeLocateCoordinator
                     Detector.RollbackLastConsume();
                 }
             }
+            return;
+        }
+
+        // 防渲染线程未就绪导致 Animator 进入 Visible 态但无人驱动 Update 而永久卡死（严禁在 StateLock 内调用 EnsureOverlayThreadRunning）
+        bool overlayReady = IsOverlayReady();
+        if (!overlayReady)
+        {
+            EnsureOverlayThreadRunning();
+            overlayReady = IsOverlayReady();
+        }
+
+        if (!overlayReady)
+        {
+            lock (StateLock)
+            {
+                Detector.RollbackLastConsume();
+            }
+            LogTriggerSuppressedRateLimited(nowMs, "渲染线程未就绪");
             return;
         }
 
@@ -352,6 +403,29 @@ public static class CursorShakeLocateCoordinator
         }
 
         RunOnOverlayThread(() => ActivateOverlayOnRenderThread(hCursor));
+    }
+
+    private static bool IsOverlayReady()
+    {
+        lock (OverlayLifecycleLock)
+        {
+            return _overlayWindow != null &&
+                   _overlayDispatcher != null &&
+                   !_overlayDispatcher.HasShutdownStarted &&
+                   !_overlayDispatcher.HasShutdownFinished;
+        }
+    }
+
+    private static void LogTriggerSuppressedRateLimited(long nowMs, string reason)
+    {
+        long lastLogMs = Interlocked.Read(ref _lastSuppressLogMs);
+        if (lastLogMs != long.MinValue && nowMs - lastLogMs < SuppressLogIntervalMs)
+            return;
+
+        if (Interlocked.CompareExchange(ref _lastSuppressLogMs, nowMs, lastLogMs) == lastLogMs)
+        {
+            AppLogger.Debug($"[CursorShake] 晃动触发被避让拦截: {reason}");
+        }
     }
 
     private static void ActivateOverlayOnRenderThread(IntPtr hCursor)
@@ -456,35 +530,64 @@ public static class CursorShakeLocateCoordinator
         _overlayWindow?.UpdateFrame(frame.Scale, frame.Opacity, hCursor, nowMs);
     }
 
-    private static bool CanTriggerMagnifier(out IntPtr hCursor, out bool shouldDiscardSamples)
+    private static bool CanTriggerMagnifier(out IntPtr hCursor, out bool shouldDiscardSamples, out string suppressReason)
     {
         hCursor = IntPtr.Zero;
         shouldDiscardSamples = true;
+        suppressReason = string.Empty;
 
         // 1. 鼠标按键按住避让（画图、拖拽窗口、框选绝不误触发）
         if (IsAnyMouseButtonPressed())
+        {
+            suppressReason = "鼠标按键按住";
             return false;
+        }
 
         // 2. 系统光标不可见避让（FPS 视角锁定、打字自动隐藏指针；瞬时隐藏不丢弃已攒晃动样本）
         if (!TryGetVisibleCursor(out hCursor))
         {
             shouldDiscardSamples = false;
+            suppressReason = "光标隐藏";
             return false;
         }
 
         // 3. 多屏感知全屏应用避让（仅当光标处于前台全屏应用所在同一物理显示器时避让）
         if (IsCursorOnFullscreenMonitor())
+        {
+            suppressReason = $"全屏避让 (前台窗口类名={GetForegroundWindowClassNameSafe()})";
             return false;
+        }
 
         // 4. 隐私遮罩 / 锁屏 / 睡眠避让
-        if (_isSessionLockedOrSuspended ||
-            _isPrivacyCurtainActive ||
-            IdleDetectionService.TryQueryIsSessionLocked() == true)
+        if (_isPrivacyCurtainActive)
         {
+            suppressReason = "隐私毛玻璃遮罩开启";
+            return false;
+        }
+
+        if (_isSessionLockedOrSuspended || IdleDetectionService.TryQueryIsSessionLocked() == true)
+        {
+            suppressReason = "系统锁屏或睡眠态";
             return false;
         }
 
         return true;
+    }
+
+    private static unsafe string GetForegroundWindowClassNameSafe()
+    {
+        try
+        {
+            HWND fg = PInvoke.GetForegroundWindow();
+            if (fg.IsNull) return "<null>";
+            Span<char> buf = stackalloc char[64];
+            int len = PInvoke.GetClassName(fg, buf);
+            return len > 0 ? new string(buf[..len]) : "<empty>";
+        }
+        catch
+        {
+            return "<unknown>";
+        }
     }
 
     private static bool IsCursorOnFullscreenMonitor()

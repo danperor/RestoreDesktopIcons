@@ -699,7 +699,7 @@
                                   VerticalAlignment="Center"
                                   Margin="0,0,18,0"
                                   Click="ChkPrivacyCurtain_Click"
-                                  ToolTip="动键鼠初检后台静默无感；未认出正脸或离席倒计时时 &lt;15ms 铺满全屏毛玻璃防偷看，且倒计时内每秒自动核验一次，认主瞬间即撤罩恢复"/>
+                                  ToolTip="动键鼠先静默认主（自适应 0.5~1.5s 延迟内认出主人全程 0 遮罩，超时仍未确认立刻弹罩兜底）；定时巡检遇暗光/侧脸/暂无人先静默复核并以右下角盾牌翻转提示，遇明确非主人/动键鼠/锁屏前瞬间弹罩防护"/>
 
                         <CheckBox x:Name="ChkIntruderCapture"
                                   Content="📸 非主人入侵自动抓拍留证"

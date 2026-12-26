@@ -46,6 +46,7 @@ public partial class GuardIndicatorWindow : Window
     private DateTime? _pauseObservedUntilUtc;
     private bool _isSpinnerRunning;
     private bool _isFailedPulseRunning;
+    private bool _isShieldFlipRunning;
     private bool _isCapsuleExpanded;
     private double _capsuleTargetWidth;
     private int _capsuleAnimationToken;
@@ -104,6 +105,9 @@ public partial class GuardIndicatorWindow : Window
         GuardIndicatorVisualSpec spec = GuardIndicatorVisualPolicy.GetVisualSpec(state);
         ApplyVisualSpec(spec);
 
+        bool shouldFlip = GuardIndicatorVisualPolicy.ShouldAnimateShieldFlip(state, status);
+        UpdateShieldFlipAnimation(shouldFlip);
+
         string tooltip;
         if (state == SmartLockGuardVisualState.Paused)
         {
@@ -117,7 +121,11 @@ public partial class GuardIndicatorWindow : Window
             SetProgressArc(0);
             tooltip = state switch
             {
-                SmartLockGuardVisualState.Guarding => CombineToolTip("隐私守护中，离席将自动锁屏", detail),
+                SmartLockGuardVisualState.Guarding => CombineToolTip(
+                    shouldFlip
+                        ? "隐私守护中 · 正在静默复核主人身份，面向镜头即可保持不锁屏"
+                        : "隐私守护中，离席将自动锁屏",
+                    detail),
                 SmartLockGuardVisualState.Starting => CombineToolTip("守护自检中", detail),
                 SmartLockGuardVisualState.Recovering => CombineToolTip("守护恢复中", detail),
                 SmartLockGuardVisualState.Degraded => CombineToolTip("保护退化", status?.DegradedReason ?? detail),
@@ -235,6 +243,32 @@ public partial class GuardIndicatorWindow : Window
                 BaseRing.BeginAnimation(OpacityProperty, null);
                 BaseRing.Opacity = 1.0;
             }
+        }
+    }
+
+    private void UpdateShieldFlipAnimation(bool shouldFlip)
+    {
+        if (shouldFlip == _isShieldFlipRunning) return;
+        _isShieldFlipRunning = shouldFlip;
+
+        if (shouldFlip)
+        {
+            var anim = new DoubleAnimationUsingKeyFrames
+            {
+                Duration = new Duration(TimeSpan.FromMilliseconds(900)),
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            anim.KeyFrames.Add(new DiscreteDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            anim.KeyFrames.Add(new EasingDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(225)), new SineEase { EasingMode = EasingMode.EaseIn }));
+            anim.KeyFrames.Add(new EasingDoubleKeyFrame(-1.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(450)), new SineEase { EasingMode = EasingMode.EaseOut }));
+            anim.KeyFrames.Add(new EasingDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(675)), new SineEase { EasingMode = EasingMode.EaseIn }));
+            anim.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(900)), new SineEase { EasingMode = EasingMode.EaseOut }));
+            ShieldFlipTransform.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
+        }
+        else
+        {
+            ShieldFlipTransform.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            ShieldFlipTransform.ScaleX = 1.0;
         }
     }
 
@@ -404,6 +438,7 @@ public partial class GuardIndicatorWindow : Window
         _capsuleCollapseTimer.Tick -= OnCapsuleCollapseTimerTick;
         _capsuleAnimationToken++;
         UpdateRingAnimations(GuardRingAnimationMode.Static);
+        UpdateShieldFlipAnimation(false);
         CapsuleTextClip.BeginAnimation(WidthProperty, null);
         CapsuleBorder.BeginAnimation(OpacityProperty, null);
 

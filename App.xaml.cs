@@ -16,6 +16,7 @@ public partial class App : System.Windows.Application
 {
     private static Mutex? _singleInstanceMutex;
     private GuardIndicatorSupervisor? _guardIndicatorSupervisor;
+    private Action? _smartLockStateChangedHandler;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -431,6 +432,8 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
             () => SmartLockService.ResumeProtection(),
             () => SmartLockService.OpenConfigWindow());
         _guardIndicatorSupervisor.Start();
+        _smartLockStateChangedHandler = () => _guardIndicatorSupervisor?.PublishNow();
+        SmartLockService.StateChanged += _smartLockStateChangedHandler;
 
         var settings = LayoutStorageService.LoadSettings();
         AutoHideCoordinator.Initialize(settings);
@@ -457,6 +460,11 @@ Windows 11 桌面图标守护程序 (RestoreDesktopIcons) CLI 命令行说明：
         };
         Exit += (s, args) =>
         {
+            if (_smartLockStateChangedHandler != null)
+            {
+                SmartLockService.StateChanged -= _smartLockStateChangedHandler;
+                _smartLockStateChangedHandler = null;
+            }
             _guardIndicatorSupervisor?.Shutdown();
             FloatingWidgetHostCoordinator.ShutdownAll();
             CursorShakeLocateCoordinator.Shutdown();

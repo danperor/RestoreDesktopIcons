@@ -125,6 +125,19 @@ public sealed class GuardIndicatorSupervisor : IDisposable
 
     public void Dispose() => Shutdown();
 
+    public void PublishNow()
+    {
+        if (_shutdown || !_started) return;
+        if (_dispatcher.CheckAccess())
+        {
+            PublishStatus();
+        }
+        else
+        {
+            _dispatcher.BeginInvoke(DispatcherPriority.Normal, PublishStatus);
+        }
+    }
+
     private void OnTimerTick(object? sender, EventArgs e)
     {
         if (_shutdown) return;

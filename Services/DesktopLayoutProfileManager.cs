@@ -499,8 +499,27 @@ public static class DesktopLayoutProfileManager
         }
     }
 
+    private static bool IsDesktopOrShellWindow(HWND hwnd)
+    {
+        if (hwnd.IsNull) return true;
+        HWND shellWnd = PInvoke.GetShellWindow();
+        if (!shellWnd.IsNull && hwnd == shellWnd)
+            return true;
+
+        Span<char> clsBuf = stackalloc char[64];
+        int len = PInvoke.GetClassName(hwnd, clsBuf);
+        if (len > 0)
+        {
+            string cls = new(clsBuf[..len]);
+            if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "#32769")
+                return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
-    /// 检测当前前台窗口是否为全屏应用（排除 Progman / WorkerW / Shell_TrayWnd / Shell_SecondaryTrayWnd 桌面与任务栏，
+    /// 检测当前前台窗口是否为全屏应用（排除 GetShellWindow / 桌面窗口 #32769 / Progman / WorkerW / Shell_TrayWnd / Shell_SecondaryTrayWnd，
     /// 并排除在无任务栏副屏或自动隐藏任务栏屏幕上处于最大化状态的普通窗口）。
     /// </summary>
     public static unsafe bool IsForegroundFullscreenApp()
@@ -508,16 +527,7 @@ public static class DesktopLayoutProfileManager
         try
         {
             HWND fg = PInvoke.GetForegroundWindow();
-            if (fg.IsNull) return false;
-
-            Span<char> clsBuf = stackalloc char[64];
-            int len = PInvoke.GetClassName(fg, clsBuf);
-            if (len > 0)
-            {
-                string cls = new(clsBuf[..len]);
-                if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
-                    return false;
-            }
+            if (IsDesktopOrShellWindow(fg)) return false;
 
             if (!PInvoke.GetWindowRect(fg, out RECT winRect)) return false;
             HMONITOR hMon = PInvoke.MonitorFromWindow(fg, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
@@ -553,16 +563,7 @@ public static class DesktopLayoutProfileManager
         try
         {
             HWND fg = PInvoke.GetForegroundWindow();
-            if (fg.IsNull) return false;
-
-            Span<char> clsBuf = stackalloc char[64];
-            int len = PInvoke.GetClassName(fg, clsBuf);
-            if (len > 0)
-            {
-                string cls = new(clsBuf[..len]);
-                if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
-                    return false;
-            }
+            if (IsDesktopOrShellWindow(fg)) return false;
 
             HMONITOR hFgMon = PInvoke.MonitorFromWindow(fg, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
             if (hFgMon.IsNull) return false;

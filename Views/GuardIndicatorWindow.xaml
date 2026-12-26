@@ -124,9 +124,14 @@
             </Canvas>
 
             <!-- 中心盾牌 + 内部状态符号 -->
-            <Viewbox Width="24"
+            <Viewbox x:Name="ShieldViewbox"
+                     Width="24"
                      Height="24"
+                     RenderTransformOrigin="0.5,0.5"
                      IsHitTestVisible="False">
+                <Viewbox.RenderTransform>
+                    <ScaleTransform x:Name="ShieldFlipTransform" ScaleX="1" ScaleY="1"/>
+                </Viewbox.RenderTransform>
                 <Canvas Width="24" Height="24">
                     <Path x:Name="ShieldPath"
                           Fill="#CC22C55E"

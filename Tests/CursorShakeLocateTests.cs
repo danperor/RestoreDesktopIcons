@@ -57,7 +57,10 @@ internal static class CursorShakeLocateTests
             ("C26_常规缩回尾段点击快收缩放连续且透明度不闪回1", C26_ClickUpgradeDuringShrinkPreservesScaleAndOpacity),
             ("C27_平稳瞄准拒绝短时高速起滑误判", C27_CalmAimingRejectsShortFastFlick),
             ("C28_高频4000Hz伴随副轴微颤仍稳定合桶检出", C28_HighPollingWithOrthogonalJitterKeepsBucketsBounded),
-            ("C29_冷起会话首帧重锚不跳过生长动画_反弹不重置", C29_AnchorSessionStartPreventsPopInWithoutBreakingReBounce)
+            ("C29_冷起会话首帧重锚不跳过生长动画_反弹不重置", C29_AnchorSessionStartPreventsPopInWithoutBreakingReBounce),
+            ("C30_在线增益校准器忽略慢速EPP办公移动_增益不塌陷", C30_DeltaCalibratorIgnoresSlowEppAiming),
+            ("C31_在线增益校准器忽略贴边半截断高速移动_增益不受污染", C31_DeltaCalibratorIgnoresPartialMonitorEdgeClip),
+            ("C32_在线增益校准器按混合DPI分桶隔离_切屏互不串扰且瞬间还原", C32_DeltaCalibratorSeparatesMixedDpiMonitorGains)
         };
 
         int passed = 0;
@@ -1049,6 +1052,100 @@ internal static class CursorShakeLocateTests
         anim.AnchorSessionStart(shrinkAt + 95);
         var bounceFrame = anim.Update(shrinkAt + 95);
         Assert(bounceFrame.Scale > shrinkMid.Scale, "缩回反向弹起会话应保留原连续进度而非重锚停滞");
+    }
+
+    private static void C30_DeltaCalibratorIgnoresSlowEppAiming()
+    {
+        var cal = new CursorDeltaCalibrator();
+        long t = 1000;
+        int curX = 300;
+        cal.ObserveScreenSample(t, curX, 300, 1.0, 1.0);
+
+        // 连续输入慢速 EPP 移动（30 raw / 100ms -> 12 DIP，速度 300 raw/s < 600、120 DIP/s < 250）
+        for (int i = 0; i < 12; i++)
+        {
+            t += 100;
+            _ = cal.NormalizeRawDelta(30, 0);
+            curX += 12;
+            cal.ObserveScreenSample(t, curX, 300, 1.0, 1.0);
+        }
+
+        AssertNear(cal.CurrentGain, 1.0, "慢速 EPP 办公移动绝不能拉塌校准增益");
+        Assert(!cal.HasCalibrated, "仅慢速 EPP 移动不应标记为已校准");
+    }
+
+    private static void C31_DeltaCalibratorIgnoresPartialMonitorEdgeClip()
+    {
+        var cal = new CursorDeltaCalibrator();
+        long t = 2000;
+        int curX = 200;
+        cal.ObserveScreenSample(t, curX, 200, 1.0, 1.0, isNearMonitorEdge: false);
+
+        // 先正常高速校准收敛接近 2.0
+        for (int i = 0; i < 8; i++)
+        {
+            t += 40;
+            _ = cal.NormalizeRawDelta(40, 0);
+            curX += 80;
+            cal.ObserveScreenSample(t, curX, 200, 1.0, 1.0, isNearMonitorEdge: false);
+        }
+        double learnedGain = cal.CurrentGain;
+        Assert(cal.HasCalibrated && learnedGain > 1.75, $"前置条件：已学增益应接近 2.0，实际={learnedGain:F3}");
+
+        // 连续输入贴边半截断的高速移动（raw=80 / 40ms = 2000 raw/s，但被屏边半截断只移动 20 DIP = 500 DIP/s）
+        for (int i = 0; i < 6; i++)
+        {
+            t += 40;
+            _ = cal.NormalizeRawDelta(80, 0);
+            curX += 20;
+            cal.ObserveScreenSample(t, curX, 200, 1.0, 1.0, isNearMonitorEdge: true);
+        }
+
+        AssertNear(cal.CurrentGain, learnedGain, "贴边半截断的高速移动绝不能污染已学增益");
+    }
+
+    private static void C32_DeltaCalibratorSeparatesMixedDpiMonitorGains()
+    {
+        var cal = new CursorDeltaCalibrator();
+        long t = 3000;
+        int curX = 100;
+
+        // 1. 在 100% DPI (1.0) 显示器校准至 ~2.0（raw=40 / 40ms -> 80 phys = 80 DIP）
+        cal.ObserveScreenSample(t, curX, 200, 1.0, 1.0);
+        for (int i = 0; i < 8; i++)
+        {
+            t += 40;
+            _ = cal.NormalizeRawDelta(40, 0);
+            curX += 80;
+            cal.ObserveScreenSample(t, curX, 200, 1.0, 1.0);
+        }
+        double gain100 = cal.CurrentGain;
+        Assert(cal.HasCalibrated && gain100 > 1.75 && gain100 <= 2.05, $"100% 屏增益应接近 2.0，实际={gain100:F3}");
+
+        // 2. 切到 150% DPI (1.5) 显示器：初次切入即切至未校准的 150 桶 (1.0)，且跨屏接缝帧不污染 100 桶
+        t += 40;
+        _ = cal.NormalizeRawDelta(80, 0);
+        curX = 2100;
+        cal.ObserveScreenSample(t, curX, 200, 1.5, 1.5);
+        AssertNear(cal.CurrentGain, 1.0, "初次切入 150% 屏应独立使用 150 桶默认增益 1.0");
+        Assert(!cal.HasCalibrated, "初次切入 150% 屏接缝不应误学");
+
+        // 在 150% 屏校准至 ~0.55（raw=100 / 40ms -> 83 phys = 55.3 DIP）
+        for (int i = 0; i < 8; i++)
+        {
+            t += 40;
+            _ = cal.NormalizeRawDelta(100, 0);
+            curX += 83;
+            cal.ObserveScreenSample(t, curX, 200, 1.5, 1.5);
+        }
+        double gain150 = cal.CurrentGain;
+        Assert(cal.HasCalibrated && gain150 < 0.70 && gain150 >= 0.48, $"150% 屏增益应收敛至 ~0.55，实际={gain150:F3}");
+
+        // 3. 切回 100% DPI (1.0) 显示器：瞬间恢复原 100 桶增益，且不受 150 屏学习串扰
+        t += 40;
+        cal.ObserveScreenSample(t, 500, 200, 1.0, 1.0);
+        AssertNear(cal.CurrentGain, gain100, "切回 100% DPI 显示器必须瞬间恢复原已学增益且互不串扰");
+        Assert(cal.HasCalibrated, "切回已校准的 100% 桶后 HasCalibrated 应保持 true");
     }
 }
 #endif

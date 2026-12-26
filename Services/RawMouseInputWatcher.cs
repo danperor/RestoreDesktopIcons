@@ -49,6 +49,8 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
     private HMONITOR _cachedMonitor;
     private double _cachedDpiScaleX = 1.0;
     private double _cachedDpiScaleY = 1.0;
+    private RECT _cachedMonitorRect;
+    private bool _hasCachedMonitorRect;
     private bool _disposed;
 
     public bool IsRunning => _isRegistered && _workerThread is { IsAlive: true };
@@ -425,8 +427,13 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
                 _lastCalibrationSampleMs = nowMs;
                 if (PInvoke.GetCursorPos(out DrawPoint cursorPt))
                 {
-                    var (dpiX, dpiY) = GetCachedMonitorDpiScale(cursorPt, nowMs);
-                    _calibrator.ObserveScreenSample(nowMs, cursorPt.X, cursorPt.Y, dpiX, dpiY);
+                    var (dpiX, dpiY, rc, hasRect) = GetCachedMonitorDpiScale(cursorPt, nowMs);
+                    bool isNearMonitorEdge = hasRect &&
+                        (cursorPt.X <= rc.left + 4 ||
+                         cursorPt.X >= rc.right - 5 ||
+                         cursorPt.Y <= rc.top + 4 ||
+                         cursorPt.Y >= rc.bottom - 5);
+                    _calibrator.ObserveScreenSample(nowMs, cursorPt.X, cursorPt.Y, dpiX, dpiY, isNearMonitorEdge);
                 }
             }
 
@@ -437,7 +444,7 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
         }
     }
 
-    private (double ScaleX, double ScaleY) GetCachedMonitorDpiScale(DrawPoint cursorPt, long nowMs)
+    private (double ScaleX, double ScaleY, RECT MonitorRect, bool HasMonitorRect) GetCachedMonitorDpiScale(DrawPoint cursorPt, long nowMs)
     {
         try
         {
@@ -460,11 +467,23 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
                         _cachedDpiScaleX = 1.0;
                         _cachedDpiScaleY = 1.0;
                     }
+
+                    var mi = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+                    if (PInvoke.GetMonitorInfo(hMon, &mi))
+                    {
+                        _cachedMonitorRect = mi.rcMonitor;
+                        _hasCachedMonitorRect = true;
+                    }
+                    else
+                    {
+                        _cachedMonitorRect = default;
+                        _hasCachedMonitorRect = false;
+                    }
                 }
             }
         }
         catch { }
 
-        return (_cachedDpiScaleX, _cachedDpiScaleY);
+        return (_cachedDpiScaleX, _cachedDpiScaleY, _cachedMonitorRect, _hasCachedMonitorRect);
     }
 }

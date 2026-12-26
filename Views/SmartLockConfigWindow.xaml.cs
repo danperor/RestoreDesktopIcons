@@ -467,7 +467,14 @@ public partial class SmartLockConfigWindow : Window
         if (snap.IsCountingDown)
         {
             ApplyTimelineStyle(TimelineWarnBg, TimelineWarnBorder, BadgeWarnFg);
-            if (curtain)
+            if (snap.IsSilentCountdown)
+            {
+                string modeTag = snap.CountdownRequiresOwner ? "静默每秒自动验主" : "静默每秒自动检测回座";
+                string flipTag = snap.IsSilentVerifyShieldFlipActive ? " · 右下角盾牌翻转提示中" : string.Empty;
+                TxtGuardTimeline.Text =
+                    $"🛡️ 【进行中：静默复核中（未遮屏{flipTag}）· 剩余 {snap.RemainingCountdownSeconds}s】{modeTag}，面向镜头即保持不锁屏 / 超时自动锁屏（退避已归零至默认 {defaultRecheckSec}s）";
+            }
+            else if (curtain)
             {
                 string modeTag = snap.CountdownRequiresOwner ? "每秒自动验主" : "每秒自动检测回座";
                 TxtGuardTimeline.Text =

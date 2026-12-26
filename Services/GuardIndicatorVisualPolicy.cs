@@ -121,6 +121,9 @@ public static class GuardIndicatorVisualPolicy
     public static TimeSpan GetCapsuleDuration(SmartLockGuardVisualState state) =>
         state == SmartLockGuardVisualState.Failed ? FailedToastDuration : DefaultToastDuration;
 
+    public static bool ShouldAnimateShieldFlip(SmartLockGuardVisualState state, SmartLockGuardStatus? status) =>
+        state == SmartLockGuardVisualState.Guarding && status?.IsAttentionVerifying == true;
+
     /// <summary>
     /// 判断本次状态刷新是否应触发微胶囊展开提示。
     /// 首次启动处于 Starting 时保持静默，待进入正式状态（如 Guarding/Paused/Failed）时再展开提示，避免闪烁打扰。

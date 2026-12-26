@@ -30,9 +30,12 @@ internal static class SmartLockStateMachineTests
         public bool CurtainActive { get; private set; }
         public bool CurtainHoldingForLock { get; private set; }
         public int CurtainShowCountdownCalls { get; private set; }
+        public int ShowCurtainVerifyingCalls { get; private set; }
         public int CurtainUpdateCalls { get; private set; }
         public int CurtainDismissCalls { get; private set; }
         public string? LastCurtainHint { get; private set; }
+        public int LastRequestedDelayMs { get; private set; }
+        private TaskCompletionSource<bool>? _wakeDelayTcs;
 
         public int LockCallCount { get; private set; }
         public bool LockReturnValue { get; set; } = true;
@@ -48,6 +51,22 @@ internal static class SmartLockStateMachineTests
         {
             UtcNow = () => UtcNow,
             TickCount = () => TickMs,
+            DelayAsync = (ms, ct) =>
+            {
+                LastRequestedDelayMs = ms;
+                var tcs = new TaskCompletionSource<bool>();
+                _wakeDelayTcs = tcs;
+                if (ct.CanBeCanceled)
+                {
+                    var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+                    _ = tcs.Task.ContinueWith(
+                        _ => reg.Dispose(),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+                return tcs.Task;
+            },
             TryGetLastInputTick = (out uint tick) =>
             {
                 tick = LastInputTickMs;
@@ -101,6 +120,7 @@ internal static class SmartLockStateMachineTests
             {
                 CurtainActive = true;
                 CurtainHoldingForLock = false;
+                ShowCurtainVerifyingCalls++;
             },
             HoldCurtainUntilSystemLocked = () =>
             {
@@ -146,6 +166,15 @@ internal static class SmartLockStateMachineTests
         {
             LastInputTickMs = TickMs;
         }
+
+        public void TriggerWakeCurtainDelay()
+        {
+            var tcs = _wakeDelayTcs;
+            if (tcs == null) return;
+            // 在无 SynchronizationContext 的线程池线程完成 tcs，使 ShowWakeCurtainAfterDelayAsync 的 ConfigureAwait(false) 延续同步内联执行完毕，
+            // 且主测试线程通过 GetResult 等待而不经由已被外层 RunAllAsync().GetResult() 阻塞的 WPF Dispatcher。
+            Task.Run(() => tcs.TrySetResult(true)).GetAwaiter().GetResult();
+        }
     }
 
     private static AppSettingsModel CreateOwnerSettings(
@@ -174,7 +203,7 @@ internal static class SmartLockStateMachineTests
         SmartLockIntruderCaptureEnabled = intruderCapture
     };
 
-    private static FaceDetectionResult MakeOwnerResult(double sim = 0.78, int faceCount = 1) => new()
+    private static FaceDetectionResult MakeOwnerResult(double sim = 0.78, int faceCount = 1, long elapsedMs = 180) => new()
     {
         IsSuccess = true,
         UsedOwnerVerification = true,
@@ -182,7 +211,7 @@ internal static class SmartLockStateMachineTests
         IsOwnerMatched = true,
         IsStrangerDetected = false,
         BestOwnerSimilarity = sim,
-        ElapsedMilliseconds = 180
+        ElapsedMilliseconds = elapsedMs
     };
 
     private static FaceDetectionResult MakeStrangerResult(double sim = 0.09, bool withEvidence = true) => new()
@@ -303,7 +332,11 @@ internal static class SmartLockStateMachineTests
             ("T36_暂停时长边界钳制_无永久暂停_守护心跳快照契约与主循环假活自检", T36_PauseDurationClampingAndGuardStatusContractAsync),
             ("T37_摄像头占用与硬件失效只进入退化_绝不永久关闭_恢复后退化清除", T37_CameraDegradationNeverBecomesPermanentDisableAsync),
             ("T38_唯一迁移入口合法性矩阵_关闭中_非法状态_非法触发源_待验拦截_到期门控", T38_UniqueTransitionEntryValidationMatrixAsync),
-            ("T39_离线守护暂停时长全档位到期恢复矩阵_精确截止_未到期不恢复_恰好到期即恢复_重设不累加", T39_PauseDurationDeadlineRecoveryMatrixAsync)
+            ("T39_离线守护暂停时长全档位到期恢复矩阵_精确截止_未到期不恢复_恰好到期即恢复_重设不累加", T39_PauseDurationDeadlineRecoveryMatrixAsync),
+            ("T40_轨道一动键鼠自适应延迟遮罩_500至1500ms边界_快路径零遮罩_慢路径弹罩与防卡死", T40_WakeInput_AdaptiveDelayCurtain_Bounds500To1500_FastZeroCurtain_SlowShieldAndCleanupAsync),
+            ("T41_轨道二没动键鼠定时巡检_真陌生人瞬罩瞬锁_疑似非主人弹罩_暗光侧脸静默与盾牌翻转", T41_ScheduledHandsOff_StrangerInstantCurtain_SidePoseSilentAndShieldFlipAsync),
+            ("T42_静默复核期间升级路径_发现陌生人_有人动鼠标_超时锁屏前防闪屏遮罩", T42_SilentScheduledCountdown_EscalatesToCurtainOnStrangerOrInputOrDeadlineAsync),
+            ("T43_跨轨即时升级_慢速定时认主巡检超500ms中途动鼠标立刻弹罩并在通过后撤罩", T43_CrossTrackEscalation_MouseInputDuringSlowScheduledOwnerCheckShowsCurtainAsync)
         };
 
         int passed = 0;
@@ -655,22 +688,24 @@ internal static class SmartLockStateMachineTests
     private static async Task T07_Curtain1sAutoVerify_OwnerRecoversAtSecond2Async()
     {
         int pollInvocations = 0;
+        bool shieldFlipSeenAfterPoll1 = false;
         var h = new FakeSmartLockHarness
         {
-            // 首检未见人脸 -> 触发 5s 毛玻璃倒计时
+            // 没动键鼠定时首检未见人脸 -> 进入无遮罩静默连续复核倒计时（不打断观影/阅读）
             OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult()),
             OnMonitorCountdown = (deadline, verifyOwner, threshold, captureEv, maxSim, pollMs, sig, onUpdate, ct) =>
             {
-                Assert(pollMs == 1000, $"毛玻璃倒计时自动核验节拍应为 1000ms，实际 {pollMs}ms");
+                Assert(pollMs == 1000, $"倒计时自动核验节拍应为 1000ms，实际 {pollMs}ms");
                 Assert(verifyOwner, "认主模式下倒计时应开启 verifyOwner");
 
-                // 模拟第 1 秒核验：未见正脸 -> 更新副文但不锁屏
+                // 模拟第 1 秒核验：未见正脸 -> 触发右下角绿色盾牌翻转提示，仍不弹全屏遮罩
                 pollInvocations++;
                 onUpdate?.Invoke(new CountdownPollUpdate
                 {
                     PollAttempt = 1,
                     SampleResult = MakeNoFaceResult()
                 });
+                shieldFlipSeenAfterPoll1 = SmartLockService.GetGuardStatus().IsAttentionVerifying;
 
                 // 模拟第 2 秒核验：主人转头正对镜头 -> 立刻返回命中，不等到第 5 秒！
                 pollInvocations++;
@@ -684,19 +719,22 @@ internal static class SmartLockStateMachineTests
         SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, recheckSec: 120, countdownSec: 5, privacyCurtain: true));
 
         h.AdvanceSeconds(60);
-        await SmartLockService.ProcessMonitorTickAsync(); // 首检无人 -> 弹毛玻璃进入 5s 倒计时
-        Assert(SmartLockService.IsCountingDown && h.CurtainActive, "应已弹出毛玻璃并进入 5s 倒计时");
+        await SmartLockService.ProcessMonitorTickAsync(); // 没动键鼠首检无人 -> 进入 5s 无遮罩静默复核
+        Assert(SmartLockService.IsCountingDown && !h.CurtainActive, "没动键鼠定时首检无人应进入无遮罩静默复核");
+        Assert(h.CurtainShowCountdownCalls == 0, "静默复核初始不应弹出全屏毛玻璃遮罩");
+        Assert(!SmartLockService.GetGuardStatus().IsAttentionVerifying, "5s 静默复核初始 (>3s 且未首轮未命中) 盾牌应保持常绿不翻转");
 
-        // 仅前进 2 秒内触发每秒自动核验（无需等到 5s 截止）
-        h.AdvanceSeconds(2);
+        // 前进 1 秒启动每秒自动核验（无需等到 5s 截止）
+        h.AdvanceSeconds(1);
         await SmartLockService.ProcessMonitorTickAsync();
 
-        Assert(h.MonitorCountdownCallCount == 1, "应启动毛玻璃倒计时每秒自动核验");
+        Assert(h.MonitorCountdownCallCount == 1, "静默复核同样必须启动每秒自动核验");
         Assert(pollInvocations == 2, "应在第 2 秒完成自动核验并立刻返回");
+        Assert(shieldFlipSeenAfterPoll1, "首轮自动核验仍未认出主人时必须置 IsAttentionVerifying=true 触发盾牌翻转");
         Assert(!SmartLockService.IsCountingDown, "第 2 秒认主通过后应立即取消倒计时");
-        Assert(!h.CurtainActive && h.CurtainDismissCalls >= 1, "认主通过后应立即淡出撤除毛玻璃罩");
+        Assert(h.CurtainShowCountdownCalls == 0 && !h.CurtainActive, "全程静默复核认主通过不得弹出任何全屏遮罩");
+        Assert(!SmartLockService.GetGuardStatus().IsAttentionVerifying, "认主通过后盾牌必须立即停止翻转恢复常绿");
         Assert(h.LockCallCount == 0, "认主通过绝不应锁屏");
-        Assert(h.LastCurtainHint != null && h.LastCurtainHint.Contains("每秒自动核验"), "倒计时期间副文应提示每秒自动核验状态");
     }
 
     private static async Task T08_CountdownSecurity_StrangerShakeNoIdleReset_NoConfigBypass_InstantLockAsync()
@@ -1769,34 +1807,78 @@ internal static class SmartLockStateMachineTests
 
     private static async Task T30_AutoExpiredResumesGuardingAndDetectionPipelineAsync()
     {
-        var h = new FakeSmartLockHarness
+        // (A) 暂停到期且用户在座：到期当拍立刻调用摄像头、不锁屏、进入 InPresenceHolding，随后离开再过 RecheckIntervalSeconds 后正常锁屏
+        int callCountA = 0;
+        var hA = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) =>
+            {
+                callCountA++;
+                return Task.FromResult(callCountA == 1 ? MakeBasicFaceResult() : MakeNoFaceResult(ownerMode: false));
+            }
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            hA.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, recheckSec: 30, countdownSec: 0, ownerVerify: false));
+
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(1)), "A: 一分钟限时暂停必须成功");
+        hA.AdvanceSeconds(30);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused && hA.DetectPresenceCallCount == 0,
+            "A: 未到期绝不提前恢复或调用摄像头");
+
+        hA.AdvanceSeconds(31);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "A: 到期必须自动恢复守护");
+        Assert(SmartLockService.PauseUntilUtc is null && SmartLockService.PauseRemaining is null, "A: 恢复后暂停状态必须彻底清零");
+        Assert(hA.DetectPresenceCallCount == 1, $"A: 暂停到期当拍必须立即调用摄像头巡检，实际={hA.DetectPresenceCallCount}");
+        Assert(hA.LockCallCount == 0 && !SmartLockService.IsCountingDown, "A: 用户在座时不得锁屏");
+        Assert(SmartLockService.GetRuntimeSnapshot().Phase == SmartLockMonitorPhase.InPresenceHolding,
+            "A: 暂停到期检出用户在座后应直接进入 InPresenceHolding");
+        var logsA = SmartLockService.GetHistoryLogs();
+        Assert(logsA.Any(l => l.Category == "恢复守护" && l.Detail.Contains("到期")),
+            "A: 到期恢复必须写入区别于手动恢复的审计日志");
+        Assert(logsA.Any(l => l.Detail.Contains("暂停到期立即巡检")),
+            "A: 到期立即巡检日志前缀应标明暂停到期立即巡检，避免出现易误解的空闲 0s");
+
+        // 随后用户离席，再过 RecheckIntervalSeconds (30s) 后正常锁屏
+        hA.AdvanceSeconds(30);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hA.DetectPresenceCallCount == 2 && hA.LockCallCount == 1,
+            "A: 用户离开并经过复检间隔后应正常检测并锁屏");
+
+        // (B) 暂停到期且用户已离席（countdownSec: 0）：到期当拍立刻检测并锁屏，不再空等 IdleThresholdSeconds
+        var hB = new FakeSmartLockHarness
         {
             OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult(ownerMode: false))
         };
         SmartLockService.InstallTestHooksAndReset(
-            h.BuildHooks(),
+            hB.BuildHooks(),
             CreateOwnerSettings(idleSec: 60, countdownSec: 0, ownerVerify: false));
-
-        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(1)), "一分钟限时暂停必须成功");
-
-        h.AdvanceSeconds(30);
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(1)), "B: 暂停必须成功");
+        hB.AdvanceSeconds(60);
         await SmartLockService.ProcessMonitorTickAsync();
-        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Paused, "未到期绝不提前恢复");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "B: 到期必须恢复 Guarding");
+        Assert(hB.DetectPresenceCallCount == 1 && hB.LockCallCount == 1,
+            $"B: 暂停到期用户已离席且 0s 倒计时必须当拍立刻检测并锁屏，实际 Detect={hB.DetectPresenceCallCount}, Lock={hB.LockCallCount}");
 
-        h.AdvanceSeconds(31);
+        // (C) 暂停到期但系统已锁屏（SimulatedOsSessionLocked = true）：恢复为 Guarding 但绝不调用摄像头
+        var hC = new FakeSmartLockHarness
+        {
+            SimulatedOsSessionLocked = false,
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult(ownerMode: false))
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            hC.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, countdownSec: 0, ownerVerify: false));
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(1)), "C: 暂停必须成功");
+        hC.SimulatedOsSessionLocked = true; // 模拟暂停期间用户按 Win+L 锁屏
+        hC.AdvanceSeconds(60);
         await SmartLockService.ProcessMonitorTickAsync();
-        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "到期必须自动恢复守护");
-        Assert(SmartLockService.PauseUntilUtc is null && SmartLockService.PauseRemaining is null, "恢复后暂停状态必须彻底清零");
-        Assert(SmartLockService.GetHistoryLogs().Any(l => l.Category == "恢复守护" && l.Detail.Contains("到期")),
-            "到期恢复必须写入区别于手动恢复的审计日志");
-        Assert(!SmartLockService.IsCountingDown && h.LockCallCount == 0,
-            "恢复瞬间必须重置空闲基线，不得沿用暂停前累积空闲直接锁屏");
-
-        // 恢复后检测链路必须真正恢复：重新累计空闲至阈值后执行巡检，确认真离席仍按安全策略锁屏
-        h.AdvanceSeconds(60);
-        await SmartLockService.ProcessMonitorTickAsync();
-        Assert(h.DetectPresenceCallCount == 1, $"恢复后检测链路必须恢复巡检，实际检测 {h.DetectPresenceCallCount} 次");
-        Assert(h.LockCallCount == 1, "恢复后确认离席且零倒计时配置下仍应安全锁屏");
+        Assert(SmartLockService.ProtectionState == SmartLockProtectionState.Guarding, "C: 到期必须恢复 Guarding");
+        Assert(SmartLockService.GetRuntimeSnapshot().IsSessionLocked, "C: 到期强制查询会话锁屏态后应同步为已锁屏");
+        Assert(hC.DetectPresenceCallCount == 0 && hC.LockCallCount == 0,
+            $"C: 系统已锁屏时到期恢复绝不得误抢摄像头或二次锁屏，实际 Detect={hC.DetectPresenceCallCount}, Lock={hC.LockCallCount}");
     }
 
     private static async Task T31_RepeatedPauseOverridesDeadlineAndManualResumeIdempotentAsync()
@@ -2181,6 +2263,291 @@ internal static class SmartLockStateMachineTests
                 $"重设为 {minutes} 分钟后剩余必须等于新档位，实际 {SmartLockService.PauseRemaining}");
             h.AdvanceSeconds(minutes * 60.0 / 3.0);
         }
+    }
+
+    private static async Task T40_WakeInput_AdaptiveDelayCurtain_Bounds500To1500_FastZeroCurtain_SlowShieldAndCleanupAsync()
+    {
+        // (A) 初始默认延迟 800ms；学到本机快识别 250ms 后夹紧下限 500ms；学到慢识别 1600ms 后硬封顶上限 1500ms
+        var hBounds = new FakeSmartLockHarness();
+        SmartLockService.InstallTestHooksAndReset(hBounds.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+        Assert(SmartLockService.GetEffectiveWakeCurtainDelayMs() == SmartLockService.WakeInputCurtainDefaultDelayMs,
+            $"A: 初始默认自适应延迟应为 800ms，实际={SmartLockService.GetEffectiveWakeCurtainDelayMs()}ms");
+
+        SmartLockService.NotifyManualCameraCheckResult(MakeOwnerResult(sim: 0.85, elapsedMs: 250));
+        Assert(SmartLockService.GetEffectiveWakeCurtainDelayMs() == SmartLockService.WakeInputCurtainMinDelayMs,
+            $"A: 学到 250ms 快识别后 (+200=450) 应夹紧至下限 500ms，实际={SmartLockService.GetEffectiveWakeCurtainDelayMs()}ms");
+
+        // 连续输入慢识别 1600ms 推动 EMA 超过 1300ms -> 必须死守硬封顶上限 1500ms
+        for (int i = 0; i < 12; i++)
+        {
+            SmartLockService.NotifyManualCameraCheckResult(MakeOwnerResult(sim: 0.85, elapsedMs: 1600));
+        }
+        Assert(SmartLockService.GetEffectiveWakeCurtainDelayMs() == SmartLockService.WakeInputCurtainMaxDelayMs,
+            $"A: 慢识别学习后必须硬封顶至上限 1500ms，实际={SmartLockService.GetEffectiveWakeCurtainDelayMs()}ms");
+
+        // (B) 动键鼠在延迟内认出主人 -> 全程 0 遮罩（ShowCurtainVerifyingCalls == 0 && !CurtainActive）
+        var fastTcs = new TaskCompletionSource<FaceDetectionResult>();
+        var hFast = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => fastTcs.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(hFast.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+        hFast.AdvanceSeconds(25);
+        hFast.SimulateUserInputNow();
+        Task fastTick = SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCheckingCamera && !hFast.CurtainActive && hFast.ShowCurtainVerifyingCalls == 0,
+            "B: 动键鼠初检启动瞬间绝不能在 15ms 内立刻加遮罩");
+        Assert(hFast.LastRequestedDelayMs == 800, $"B: 延迟定时器应按默认 800ms 调度，实际={hFast.LastRequestedDelayMs}ms");
+
+        fastTcs.SetResult(MakeOwnerResult(sim: 0.88, elapsedMs: 320));
+        await fastTick;
+        Assert(hFast.ShowCurtainVerifyingCalls == 0 && !hFast.CurtainActive && hFast.LockCallCount == 0,
+            "B: 延迟内认出主人必须全程 0 遮罩放行");
+
+        // (C) 动键鼠超过延迟 -> 立刻弹罩兜底，随后认出主人 -> 立刻撤罩
+        var slowTcs = new TaskCompletionSource<FaceDetectionResult>();
+        var hSlow = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => slowTcs.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(hSlow.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+        hSlow.AdvanceSeconds(25);
+        hSlow.SimulateUserInputNow();
+        Task slowTick = SmartLockService.ProcessMonitorTickAsync();
+        Assert(!hSlow.CurtainActive, "C: 延迟到期前不应弹罩");
+
+        hSlow.TriggerWakeCurtainDelay();
+        Assert(hSlow.ShowCurtainVerifyingCalls == 1 && hSlow.CurtainActive, "C: 超过延迟仍未确认必须立刻弹罩兜底");
+
+        slowTcs.SetResult(MakeOwnerResult(sim: 0.86, elapsedMs: 1100));
+        await slowTick;
+        Assert(!hSlow.CurtainActive && hSlow.CurtainDismissCalls >= 1 && hSlow.LockCallCount == 0,
+            "C: 弹罩后认出主人必须立刻撤罩恢复桌面");
+
+        // (D1) 弹罩后摄像头返回占用/取消/异常 -> finally 必须撤罩绝不卡死
+        foreach (var failureKind in new[] { "busy", "cancel", "exception" })
+        {
+            var errTcs = new TaskCompletionSource<FaceDetectionResult>();
+            var hErr = new FakeSmartLockHarness
+            {
+                OnDetectPresence = (_, _, _, _) => errTcs.Task
+            };
+            SmartLockService.InstallTestHooksAndReset(hErr.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+            hErr.AdvanceSeconds(25);
+            hErr.SimulateUserInputNow();
+            Task errTick = SmartLockService.ProcessMonitorTickAsync();
+            hErr.TriggerWakeCurtainDelay();
+            Assert(hErr.CurtainActive, $"D1[{failureKind}]: 前置应已弹罩");
+
+            if (failureKind == "busy")
+                errTcs.SetResult(MakeCameraBusyResult());
+            else if (failureKind == "cancel")
+                errTcs.SetResult(new FaceDetectionResult { IsSuccess = false, IsCanceled = true, UsedOwnerVerification = true });
+            else
+                errTcs.SetException(new InvalidOperationException("simulated camera crash"));
+
+            await errTick;
+            Assert(!hErr.CurtainActive && hErr.CurtainDismissCalls >= 1,
+                $"D1[{failureKind}]: 弹罩后发生 {failureKind} 时 finally 必须撤罩不卡死");
+        }
+
+        // (D2) 延迟内极速命中真陌生人 (<0.20) -> 锁屏前补弹防闪屏遮罩并保持锁屏
+        var hFastStranger = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.08, withEvidence: true))
+        };
+        SmartLockService.InstallTestHooksAndReset(hFastStranger.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+        hFastStranger.AdvanceSeconds(25);
+        hFastStranger.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hFastStranger.LockCallCount == 1 && hFastStranger.CurtainHoldingForLock && hFastStranger.ShowCurtainVerifyingCalls >= 1,
+            "D2: 延迟内极速命中真陌生人必须在锁屏前补弹遮罩并保持至系统锁屏");
+    }
+
+    private static async Task T41_ScheduledHandsOff_StrangerInstantCurtain_SidePoseSilentAndShieldFlipAsync()
+    {
+        // (A) 没动键鼠定时巡检命中明确真陌生人 (<0.20) -> 立刻遮罩 + 留证 + 瞬锁
+        var hTrueStranger = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.12, withEvidence: true))
+        };
+        SmartLockService.InstallTestHooksAndReset(hTrueStranger.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5, privacyCurtain: true));
+        hTrueStranger.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hTrueStranger.LockCallCount == 1 && hTrueStranger.CurtainHoldingForLock && hTrueStranger.CapturedEvidence.Count == 1,
+            "A: 定时巡检命中真陌生人 (<0.20) 必须第一时间遮罩+留证+瞬锁");
+        Assert(!SmartLockService.IsCountingDown, "A: 真陌生人瞬锁不应进入倒计时");
+
+        // (B) 没动键鼠定时巡检命中疑似非主人 (0.25 in [0.20, 0.32)) -> 立刻弹遮罩进 5s 复核
+        var hSuspect = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.25, withEvidence: true))
+        };
+        SmartLockService.InstallTestHooksAndReset(hSuspect.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5, privacyCurtain: true));
+        hSuspect.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCountingDown && hSuspect.CurtainActive && hSuspect.CurtainShowCountdownCalls == 1,
+            "B: 定时巡检命中疑似非主人 (0.25) 必须第一时间弹出全屏毛玻璃进入 5s 复核");
+        Assert(!SmartLockService.GetGuardStatus().IsAttentionVerifying, "B: 已弹遮罩时不应启动静默盾牌翻转");
+
+        // (C) 没动键鼠定时巡检命中暗光侧脸 (0.38, 阈值 0.45) -> 无遮罩静默复核，首轮未认出触发盾牌翻转，认主通过后停翻且全程 0 遮罩
+        bool flipSeenOnPoll1 = false;
+        var hSidePose = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeStrangerResult(sim: 0.38, withEvidence: true)),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, onUpdate, _) =>
+            {
+                onUpdate?.Invoke(new CountdownPollUpdate
+                {
+                    PollAttempt = 1,
+                    SampleResult = MakeStrangerResult(sim: 0.40, withEvidence: false)
+                });
+                flipSeenOnPoll1 = SmartLockService.GetGuardStatus().IsAttentionVerifying;
+                return Task.FromResult(new CountdownMonitorResult
+                {
+                    CompletedByMatch = true,
+                    FinalResult = MakeOwnerResult(sim: 0.85)
+                });
+            }
+        };
+        SmartLockService.InstallTestHooksAndReset(hSidePose.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5, privacyCurtain: true));
+        hSidePose.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCountingDown && !hSidePose.CurtainActive && SmartLockService.GetRuntimeSnapshot().IsSilentCountdown,
+            "C: 定时巡检暗光侧脸 (0.38) 必须进入无遮罩静默复核");
+
+        hSidePose.AdvanceSeconds(1);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(flipSeenOnPoll1, "C: 静默复核首轮未认出主人必须触发盾牌翻转 (IsAttentionVerifying=true)");
+        Assert(!SmartLockService.IsCountingDown && !SmartLockService.GetGuardStatus().IsAttentionVerifying,
+            "C: 认主通过后必须停止翻转恢复常绿");
+        Assert(hSidePose.CurtainShowCountdownCalls == 0 && !hSidePose.CurtainActive && hSidePose.LockCallCount == 0,
+            "C: 暗光侧脸静默复核认主通过必须全程 0 遮罩且不锁屏");
+    }
+
+    private static async Task T42_SilentScheduledCountdown_EscalatesToCurtainOnStrangerOrInputOrDeadlineAsync()
+    {
+        // (A) 静默复核期间轮询命中明确陌生人 (0.15) -> 立刻停翻盾牌并弹出全屏遮罩
+        var monitorTcsA = new TaskCompletionSource<CountdownMonitorResult>();
+        Action<CountdownPollUpdate>? capturedOnUpdateA = null;
+        var hA = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult()),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, onUpdate, _) =>
+            {
+                capturedOnUpdateA = onUpdate;
+                return monitorTcsA.Task;
+            }
+        };
+        SmartLockService.InstallTestHooksAndReset(hA.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5, privacyCurtain: true));
+        hA.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync(); // 进入静默复核
+        Assert(SmartLockService.IsCountingDown && !hA.CurtainActive, "A: 前置应处于无遮罩静默复核");
+
+        hA.AdvanceMilliseconds(250);
+        Task pollTaskA = SmartLockService.ProcessMonitorTickAsync();
+        Assert(capturedOnUpdateA != null, "A: 应已进入每秒自动核验循环");
+
+        // 先经一轮无人触发盾牌翻转
+        capturedOnUpdateA!(new CountdownPollUpdate { PollAttempt = 1, SampleResult = MakeNoFaceResult() });
+        Assert(SmartLockService.GetGuardStatus().IsAttentionVerifying && !hA.CurtainActive, "A: 第 1 轮无人应翻转盾牌且不弹罩");
+
+        // 第 2 轮命中明确陌生人 (0.15) -> 立刻停翻并弹出全屏遮罩
+        capturedOnUpdateA!(new CountdownPollUpdate { PollAttempt = 2, SampleResult = MakeStrangerResult(sim: 0.15, withEvidence: true) });
+        Assert(hA.CurtainActive && hA.CurtainShowCountdownCalls == 1 && !SmartLockService.GetGuardStatus().IsAttentionVerifying,
+            "A: 静默复核期间发现明确陌生人必须立刻停翻盾牌并弹出全屏遮罩");
+
+        monitorTcsA.SetResult(new CountdownMonitorResult { CompletedByDeadline = true, FinalResult = MakeStrangerResult(sim: 0.15, withEvidence: true) });
+        await pollTaskA;
+        Assert(hA.LockCallCount == 1 && hA.CurtainHoldingForLock, "A: 截止仍为陌生人必须保持遮罩锁屏");
+
+        // (B) 静默复核期间有人动鼠标（认主模式）-> 立刻停翻盾牌并弹出全屏遮罩 + 触发插队信号
+        var monitorTcsB = new TaskCompletionSource<CountdownMonitorResult>();
+        SemaphoreSlim? capturedSigB = null;
+        Action<CountdownPollUpdate>? capturedOnUpdateB = null;
+        var hB = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult()),
+            OnMonitorCountdown = (_, _, _, _, _, _, sig, onUpdate, _) =>
+            {
+                capturedSigB = sig;
+                capturedOnUpdateB = onUpdate;
+                return monitorTcsB.Task;
+            }
+        };
+        SmartLockService.InstallTestHooksAndReset(hB.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5, privacyCurtain: true));
+        hB.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        hB.AdvanceMilliseconds(250);
+        Task pollTaskB = SmartLockService.ProcessMonitorTickAsync();
+        capturedOnUpdateB!(new CountdownPollUpdate { PollAttempt = 1, SampleResult = MakeNoFaceResult() });
+        Assert(SmartLockService.GetGuardStatus().IsAttentionVerifying && !hB.CurtainActive, "B: 前置应处于静默复核且盾牌翻转中");
+
+        hB.AdvanceMilliseconds(300);
+        hB.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hB.CurtainActive && hB.CurtainShowCountdownCalls == 1 && !SmartLockService.GetGuardStatus().IsAttentionVerifying,
+            "B: 静默复核期间动键鼠必须立刻停翻盾牌并升级弹出全屏遮罩");
+        Assert(capturedSigB != null && capturedSigB.CurrentCount == 1,
+            "B: 静默复核期间动键鼠升级后必须同步触发插队核验信号");
+
+        monitorTcsB.SetResult(new CountdownMonitorResult { CompletedByMatch = true, FinalResult = MakeOwnerResult(sim: 0.87) });
+        await pollTaskB;
+        Assert(!hB.CurtainActive && hB.LockCallCount == 0, "B: 插队核验确认为主人后应正常撤罩不锁屏");
+
+        // (C) 静默复核到期仍无人 -> 锁屏前弹出遮罩并保持锁屏
+        var hC = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult()),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByDeadline = true,
+                FinalResult = MakeNoFaceResult()
+            })
+        };
+        SmartLockService.InstallTestHooksAndReset(hC.BuildHooks(), CreateOwnerSettings(idleSec: 60, countdownSec: 5, privacyCurtain: true));
+        hC.AdvanceSeconds(60);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(!hC.CurtainActive, "C: 静默复核启动时不应弹罩");
+        hC.AdvanceSeconds(1);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hC.LockCallCount == 1 && hC.CurtainHoldingForLock && hC.ShowCurtainVerifyingCalls >= 1,
+            "C: 静默复核到期仍无人必须在锁屏前补弹遮罩并保持锁屏");
+    }
+
+    private static async Task T43_CrossTrackEscalation_MouseInputDuringSlowScheduledOwnerCheckShowsCurtainAsync()
+    {
+        var slowScheduledTcs = new TaskCompletionSource<FaceDetectionResult>();
+        var h = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => slowScheduledTcs.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+
+        // 达到 60s 触发轨道二定时认主巡检（挂起在 slowScheduledTcs）
+        h.AdvanceSeconds(60);
+        Task scheduledTask = SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCheckingCamera && !h.CurtainActive, "定时巡检开始时不应弹罩");
+
+        // 300ms (< 500ms) 内有人动鼠标：尚未达 500ms 延迟阈值，不弹罩
+        h.AdvanceMilliseconds(300);
+        h.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(!h.CurtainActive, "巡检耗时 < 500ms 时不应提前弹罩");
+
+        // 再推进 250ms（累计 550ms >= 500ms）：因上次探测未篡改 LastKnownInputTick，本次立即跨轨升级弹罩
+        h.AdvanceMilliseconds(250);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(h.CurtainActive && h.ShowCurtainVerifyingCalls == 1,
+            "轨道二巡检超 500ms 且中途有人动鼠标必须立即跨轨升级弹出 ShowCurtainVerifying");
+
+        // 巡检返回原主人通过 -> finally 必须正常淡出撤罩且重置空闲基线
+        slowScheduledTcs.SetResult(MakeOwnerResult(sim: 0.89, elapsedMs: 600));
+        await scheduledTask;
+        Assert(!h.CurtainActive && h.CurtainDismissCalls >= 1 && h.LockCallCount == 0,
+            "跨轨升级后主人验主通过必须正常撤罩且不锁屏");
+        Assert(SmartLockService.CurrentIdleSeconds == 0,
+            "巡检期间主人动键鼠通过后应正确感知 inputOccurredDuringCheck 并归零空闲基线");
     }
 }
 #endif

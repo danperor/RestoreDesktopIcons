@@ -165,6 +165,36 @@ public static class CameraFaceDetectionService
     private static string? _cachedResolvedDeviceId;
     private static string? _cachedResolvedDeviceName;
 
+    private static readonly object _exclusiveIdleDevicesLock = new();
+    private static readonly HashSet<string> _exclusivePreferredWhenIdleDevices = new(StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsDeviceExclusivePreferredWhenIdle(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return false;
+        lock (_exclusiveIdleDevicesLock)
+        {
+            return _exclusivePreferredWhenIdleDevices.Contains(deviceId);
+        }
+    }
+
+    private static void MarkDeviceExclusivePreferredWhenIdle(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return;
+        lock (_exclusiveIdleDevicesLock)
+        {
+            _exclusivePreferredWhenIdleDevices.Add(deviceId);
+        }
+    }
+
+    private static void UnmarkDeviceExclusivePreferredWhenIdle(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return;
+        lock (_exclusiveIdleDevicesLock)
+        {
+            _exclusivePreferredWhenIdleDevices.Remove(deviceId);
+        }
+    }
+
     /// <summary>
     /// USB 摄像头冷启动等待首帧到达的最大时间（毫秒），不挤占首帧之后的曝光稳定抽检窗口
     /// </summary>
@@ -650,6 +680,7 @@ public static class CameraFaceDetectionService
         public int AnalyzedDistinctFrames { get; init; }
         public string FrameReaderStartStatus { get; init; } = "NotStarted";
         public string VideoFormatDescription { get; init; } = "Unknown";
+        public string ResolvedDeviceId { get; init; } = string.Empty;
         public bool HardwareMissing { get; init; }
         public string ErrorMessage { get; init; } = string.Empty;
         public Exception? Error { get; init; }
@@ -729,6 +760,7 @@ public static class CameraFaceDetectionService
         SoftwareBitmap? lastDetectGrayBitmap = null;
 
         string deviceName = fallbackDeviceName;
+        string resolvedDeviceId = string.Empty;
         bool isSharedReadOnly = !forceExclusive;
         bool proactiveSharedReadOnly = false;
         string? proactiveSharedAppKey = null;
@@ -747,6 +779,7 @@ public static class CameraFaceDetectionService
         {
             Status = status,
             DeviceName = deviceName,
+            ResolvedDeviceId = resolvedDeviceId,
             IsSharedReadOnly = isSharedReadOnly,
             ProactiveSharedReadOnly = proactiveSharedReadOnly,
             ProactiveSharedAppKey = proactiveSharedAppKey,
@@ -763,7 +796,7 @@ public static class CameraFaceDetectionService
 
         try
         {
-            (bool initOk, string openedDeviceName, bool openedSharedReadOnly, bool openedProactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
+            (bool initOk, string openedDeviceId, string openedDeviceName, bool openedSharedReadOnly, bool openedProactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
             try
             {
                 openRes = await OpenMediaCaptureAsync(preferredDeviceId, forceExclusive, token, readOnlyDetection: true).ConfigureAwait(false);
@@ -786,6 +819,7 @@ public static class CameraFaceDetectionService
                 deviceName = string.IsNullOrWhiteSpace(openRes.openedDeviceName)
                     ? fallbackDeviceName
                     : openRes.openedDeviceName;
+                resolvedDeviceId = openRes.openedDeviceId;
                 return BuildDiagnosticOutcome(
                     CaptureAttemptStatus.OpenFailed,
                     hardwareMissing: openRes.hardwareMissing,
@@ -793,6 +827,7 @@ public static class CameraFaceDetectionService
             }
 
             mediaCapture = openRes.captureObj;
+            resolvedDeviceId = openRes.openedDeviceId;
             deviceName = openRes.openedDeviceName;
             isSharedReadOnly = openRes.openedSharedReadOnly;
             proactiveSharedReadOnly = openRes.openedProactiveSharedReadOnly;
@@ -977,14 +1012,14 @@ public static class CameraFaceDetectionService
                                 using var frameRef = frameReader.TryAcquireLatestFrame();
                                 if (frameRef == null)
                                 {
-                                    await Task.Delay(25, token).ConfigureAwait(false);
+                                    await Task.Delay(10, token).ConfigureAwait(false);
                                     continue;
                                 }
 
                                 var frameTime = frameRef.SystemRelativeTime;
                                 if (frameTime.HasValue && lastFrameTimestamp.HasValue && frameTime.Value == lastFrameTimestamp.Value)
                                 {
-                                    await Task.Delay(25, token).ConfigureAwait(false);
+                                    await Task.Delay(10, token).ConfigureAwait(false);
                                     continue;
                                 }
 
@@ -1068,7 +1103,7 @@ public static class CameraFaceDetectionService
                                     }
                                 }
 
-                                await Task.Delay(95, token).ConfigureAwait(false);
+                                await Task.Delay(analyzedDistinctFrames < 3 ? 40 : 80, token).ConfigureAwait(false);
                             }
                         }
                         finally
@@ -1126,6 +1161,7 @@ public static class CameraFaceDetectionService
             {
                 Status = CaptureAttemptStatus.Completed,
                 DeviceName = deviceName,
+                ResolvedDeviceId = resolvedDeviceId,
                 IsSharedReadOnly = isSharedReadOnly,
                 ProactiveSharedReadOnly = proactiveSharedReadOnly,
                 ProactiveSharedAppKey = proactiveSharedAppKey,
@@ -1332,12 +1368,30 @@ public static class CameraFaceDetectionService
                     return BuildOpenFailedOutput(attempt1, useOnnxOwnerVerify, sw.ElapsedMilliseconds);
                 }
 
-                // 若第 1 轮回退 ExclusiveControl 后成功拿到帧，说明先前的注册表记录属于陈旧未出流状态，缓存其 Start 时间戳避免后续重复等待 900ms
-                if (attempt1.CapturedViaFrameReader &&
-                    !string.IsNullOrEmpty(attempt0.ProactiveSharedAppKey) &&
-                    attempt0.ProactiveSharedStartTime > 0)
+                // 若第 1 轮回退 ExclusiveControl 后成功拿到帧：
+                // - 若原为注册表陈旧占用记录，缓存其 Start 时间戳避免后续重复等待 900ms；
+                // - 若原无已知外部占用，说明该驱动空闲时 SharedReadOnly 无法出流，记住设备直连 ExclusiveControl 快路径。
+                if (attempt1.CapturedViaFrameReader)
                 {
-                    MarkWebcamEntryAsStale(attempt0.ProactiveSharedAppKey, attempt0.ProactiveSharedStartTime);
+                    if (!string.IsNullOrEmpty(attempt0.ProactiveSharedAppKey) &&
+                        attempt0.ProactiveSharedStartTime > 0)
+                    {
+                        MarkWebcamEntryAsStale(attempt0.ProactiveSharedAppKey, attempt0.ProactiveSharedStartTime);
+                    }
+                    else if (!attempt0.ProactiveSharedReadOnly)
+                    {
+                        string resolvedId = !string.IsNullOrWhiteSpace(attempt1.ResolvedDeviceId)
+                            ? attempt1.ResolvedDeviceId
+                            : attempt0.ResolvedDeviceId;
+                        if (string.IsNullOrWhiteSpace(resolvedId))
+                        {
+                            lock (_deviceCacheLock)
+                            {
+                                resolvedId = _cachedResolvedDeviceId ?? string.Empty;
+                            }
+                        }
+                        MarkDeviceExclusivePreferredWhenIdle(resolvedId);
+                    }
                 }
 
                 finalAttempt = attempt1;
@@ -1589,18 +1643,20 @@ public static class CameraFaceDetectionService
             }
 
             string deviceName = "默认摄像头";
+            string resolvedDeviceId = string.Empty;
             bool isSharedReadOnly = false;
+            bool attempt0ProactiveSharedReadOnly = false;
             string? proactiveSharedAppKey = null;
             long proactiveSharedStartTime = 0;
             bool streamReady = false;
             TimeSpan? lastFrameTimestamp = null;
             int totalFramesSeen = 0;
 
-            // 倒计时核验同样默认 SharedReadOnly；仅明确占用证据对应的陈旧记录才回退独占验证
+            // 倒计时核验同样默认 SharedReadOnly（命中空闲独占快路径且无外部占用时可直连 ExclusiveControl）
             for (int openAttempt = 0; openAttempt < 2; openAttempt++)
             {
                 bool forceExclusive = openAttempt > 0;
-                (bool initOk, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
+                (bool initOk, string openedDeviceId, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
                 try
                 {
                     openRes = await OpenMediaCaptureAsync(preferredDeviceId, forceExclusive, token, readOnlyDetection: true).ConfigureAwait(false);
@@ -1656,8 +1712,16 @@ public static class CameraFaceDetectionService
                 }
 
                 mediaCapture = openRes.captureObj;
+                if (!string.IsNullOrWhiteSpace(openRes.openedDeviceId))
+                {
+                    resolvedDeviceId = openRes.openedDeviceId;
+                }
                 deviceName = openRes.openedDeviceName;
                 isSharedReadOnly = openRes.openedSharedReadOnly;
+                if (openAttempt == 0)
+                {
+                    attempt0ProactiveSharedReadOnly = openRes.proactiveSharedReadOnly;
+                }
                 if (openRes.proactiveSharedReadOnly)
                 {
                     proactiveSharedAppKey = openRes.openedAppKey;
@@ -1797,9 +1861,23 @@ public static class CameraFaceDetectionService
                 if (gotFirstFrame)
                 {
                     streamReady = true;
-                    if (openAttempt == 1 && !string.IsNullOrEmpty(proactiveSharedAppKey) && proactiveSharedStartTime > 0)
+                    if (openAttempt == 1)
                     {
-                        MarkWebcamEntryAsStale(proactiveSharedAppKey, proactiveSharedStartTime);
+                        if (!string.IsNullOrEmpty(proactiveSharedAppKey) && proactiveSharedStartTime > 0)
+                        {
+                            MarkWebcamEntryAsStale(proactiveSharedAppKey, proactiveSharedStartTime);
+                        }
+                        else if (!attempt0ProactiveSharedReadOnly)
+                        {
+                            if (string.IsNullOrWhiteSpace(resolvedDeviceId))
+                            {
+                                lock (_deviceCacheLock)
+                                {
+                                    resolvedDeviceId = _cachedResolvedDeviceId ?? string.Empty;
+                                }
+                            }
+                            MarkDeviceExclusivePreferredWhenIdle(resolvedDeviceId);
+                        }
                     }
                 }
                 break;
@@ -2281,7 +2359,7 @@ public static class CameraFaceDetectionService
             for (int openAttempt = 0; openAttempt < 2; openAttempt++)
             {
                 bool forceExclusive = openAttempt > 0;
-                (bool initOk, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
+                (bool initOk, string openedDeviceId, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
                 try
                 {
                     openRes = await OpenMediaCaptureAsync(preferredDeviceId, forceExclusive, token).ConfigureAwait(false);
@@ -2719,7 +2797,7 @@ public static class CameraFaceDetectionService
             for (int openAttempt = 0; openAttempt < 2; openAttempt++)
             {
                 bool forceExclusive = openAttempt > 0;
-                (bool initOk, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
+                (bool initOk, string openedDeviceId, string openedDeviceName, bool openedSharedReadOnly, bool proactiveSharedReadOnly, string? openedAppKey, long openedStartTime, string initError, MediaCapture? captureObj, bool hardwareMissing) openRes;
                 try
                 {
                     openRes = await OpenMediaCaptureAsync(preferredDeviceId, forceExclusive, token).ConfigureAwait(false);
@@ -3442,22 +3520,28 @@ public static class CameraFaceDetectionService
             _cachedResolvedDeviceId = null;
             _cachedResolvedDeviceName = null;
         }
+        lock (_exclusiveIdleDevicesLock)
+        {
+            _exclusivePreferredWhenIdleDevices.Clear();
+        }
     }
 
-    private static async Task<(bool Ok, string DeviceName, bool IsSharedReadOnly, bool ProactiveSharedReadOnly, string? ActiveAppKey, long ActiveStartTime, string ErrorMessage, MediaCapture? Capture, bool HardwareMissing)>
+    private static async Task<(bool Ok, string ResolvedDeviceId, string DeviceName, bool IsSharedReadOnly, bool ProactiveSharedReadOnly, string? ActiveAppKey, long ActiveStartTime, string ErrorMessage, MediaCapture? Capture, bool HardwareMissing)>
         OpenMediaCaptureAsync(string? preferredDeviceId, bool forceExclusiveControl, CancellationToken token, bool readOnlyDetection = false)
     {
         var (found, targetDeviceId, deviceName) = await ResolveTargetCameraDeviceAsync(preferredDeviceId, forceRefresh: false, token).ConfigureAwait(false);
         if (!found)
         {
-            return (false, string.Empty, false, false, null, 0, "未检测到任何摄像头硬件，请检查设备连接或驱动。", null, true);
+            return (false, string.Empty, string.Empty, false, false, null, 0, "未检测到任何摄像头硬件，请检查设备连接或驱动。", null, true);
         }
 
-        // 后台巡检只需读帧，按 MediaCapture 契约始终优先 SharedReadOnly；注册表仅补充占用证据，不再作为共享接入前提。
+        // 后台巡检优先 SharedReadOnly；但若已证实当前摄像头空闲时 SharedReadOnly 无法出流且当前无已知外部占用，
+        // 则直连 ExclusiveControl 省去约 900ms 空等；只要检测到外部会议/视频占用，必须始终走 SharedReadOnly 绝不抢占。
         string? activeAppKey = null;
         long activeStartTime = 0;
         bool knownExternalOccupancy = !forceExclusiveControl && IsAnotherProcessUsingWebcam(out activeAppKey, out activeStartTime);
-        if (!forceExclusiveControl && (readOnlyDetection || knownExternalOccupancy))
+        bool devicePrefersExclusiveWhenIdle = !knownExternalOccupancy && IsDeviceExclusivePreferredWhenIdle(targetDeviceId);
+        if (!forceExclusiveControl && (knownExternalOccupancy || (readOnlyDetection && !devicePrefersExclusiveWhenIdle)))
         {
             if (knownExternalOccupancy)
             {
@@ -3474,7 +3558,7 @@ public static class CameraFaceDetectionService
                     SharingMode = MediaCaptureSharingMode.SharedReadOnly
                 };
                 await sharedCapture.InitializeAsync(sharedSettings).AsTask(token).ConfigureAwait(false);
-                return (true, deviceName, true, knownExternalOccupancy, activeAppKey, activeStartTime, string.Empty, sharedCapture, false);
+                return (true, targetDeviceId, deviceName, true, knownExternalOccupancy, activeAppKey, activeStartTime, string.Empty, sharedCapture, false);
             }
             catch (OperationCanceledException)
             {
@@ -3492,7 +3576,7 @@ public static class CameraFaceDetectionService
             }
         }
 
-        // 2. 录入或共享初始化失败时使用 ExclusiveControl（若缓存设备 ID 因热插拔失效，自动刷新一次设备列表重试）
+        // 2. 录入、空闲独占快路径或共享初始化失败时使用 ExclusiveControl（若缓存设备 ID 因热插拔失效，自动刷新一次设备列表重试）
         for (int devAttempt = 0; devAttempt < 2; devAttempt++)
         {
             var mediaCapture = new MediaCapture();
@@ -3506,7 +3590,7 @@ public static class CameraFaceDetectionService
                     SharingMode = MediaCaptureSharingMode.ExclusiveControl
                 };
                 await mediaCapture.InitializeAsync(initSettings).AsTask(token).ConfigureAwait(false);
-                return (true, deviceName, false, false, null, 0, string.Empty, mediaCapture, false);
+                return (true, targetDeviceId, deviceName, false, false, null, 0, string.Empty, mediaCapture, false);
             }
             catch (OperationCanceledException)
             {
@@ -3518,16 +3602,20 @@ public static class CameraFaceDetectionService
                 mediaCapture.Dispose();
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
                 mediaCapture.Dispose();
-                if (devAttempt == 0)
+                if (IsLikelySharingConflictException(ex))
+                {
+                    UnmarkDeviceExclusivePreferredWhenIdle(targetDeviceId);
+                }
+                else if (devAttempt == 0)
                 {
                     InvalidateDeviceCache();
                     var refreshed = await ResolveTargetCameraDeviceAsync(preferredDeviceId, forceRefresh: true, token).ConfigureAwait(false);
                     if (!refreshed.Found)
                     {
-                        return (false, string.Empty, false, false, null, 0, "未检测到任何摄像头硬件（设备可能已拔出或禁用）。", null, true);
+                        return (false, string.Empty, string.Empty, false, false, null, 0, "未检测到任何摄像头硬件（设备可能已拔出或禁用）。", null, true);
                     }
                     if (!string.Equals(refreshed.DeviceId, targetDeviceId, StringComparison.OrdinalIgnoreCase))
                     {
@@ -3557,7 +3645,7 @@ public static class CameraFaceDetectionService
                 SharingMode = MediaCaptureSharingMode.SharedReadOnly
             };
             await fallbackCapture.InitializeAsync(sharedSettings).AsTask(token).ConfigureAwait(false);
-            return (true, deviceName, true, false, null, 0, string.Empty, fallbackCapture, false);
+            return (true, targetDeviceId, deviceName, true, false, null, 0, string.Empty, fallbackCapture, false);
         }
         catch
         {
