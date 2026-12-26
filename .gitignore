@@ -21,6 +21,11 @@ settings.json
 smartlock_history.json
 owner_face_profile.dat
 intruder_captures/
+explorer_popup_history.json
+explorer_popup_evidence/
+
+## 调试与问题复现产物
+.bugfix/
 
 ## 历史调试过程测试截图
 defview_*.png
