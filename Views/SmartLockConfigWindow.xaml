@@ -683,7 +683,7 @@
                               VerticalAlignment="Center"
                               HorizontalAlignment="Right"
                               Click="ChkStrictNoFaceOnInput_Click"
-                              ToolTip="未勾选(默认)：空闲后动键鼠若未拍到正脸，先弹 5 秒核验提示（毛玻璃罩下每秒自动核验）请主人正对镜头；勾选后：只要未认出主人就直接锁屏"/>
+                              ToolTip="未勾选(默认)：空闲后动键鼠若未拍到正脸，先弹 5 秒核验提示（毛玻璃罩下每秒自动核验）请主人正对镜头；勾选后(严格)：开启毛玻璃罩时立即全屏遮屏复核 3 秒，超时未认出主人即锁屏（未开遮罩则直接瞬锁）"/>
                 </Grid>
 
                 <Border Height="1" Background="#EFF6FF" Margin="0,0,0,7"/>

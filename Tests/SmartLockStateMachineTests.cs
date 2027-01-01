@@ -336,7 +336,9 @@ internal static class SmartLockStateMachineTests
             ("T40_轨道一动键鼠自适应延迟遮罩_500至1500ms边界_快路径零遮罩_慢路径弹罩与防卡死", T40_WakeInput_AdaptiveDelayCurtain_Bounds500To1500_FastZeroCurtain_SlowShieldAndCleanupAsync),
             ("T41_轨道二没动键鼠定时巡检_真陌生人瞬罩瞬锁_疑似非主人弹罩_暗光侧脸静默与盾牌翻转", T41_ScheduledHandsOff_StrangerInstantCurtain_SidePoseSilentAndShieldFlipAsync),
             ("T42_静默复核期间升级路径_发现陌生人_有人动鼠标_超时锁屏前防闪屏遮罩", T42_SilentScheduledCountdown_EscalatesToCurtainOnStrangerOrInputOrDeadlineAsync),
-            ("T43_跨轨即时升级_慢速定时认主巡检超500ms中途动鼠标立刻弹罩并在通过后撤罩", T43_CrossTrackEscalation_MouseInputDuringSlowScheduledOwnerCheckShowsCurtainAsync)
+            ("T43_跨轨即时升级_自适应500至1500ms硬封顶弹罩与暂停到期验主日志", T43_CrossTrackEscalation_MouseInputDuringSlowScheduledOwnerCheckShowsCurtainAsync),
+            ("T44_严格模式动键鼠0人脸_开遮罩3秒遮屏复核绝不豁免_认主撤罩_超时必锁_无遮罩瞬锁", T44_StrictNoFaceOnWakeInput_CurtainEnabledShielded3sReview_NoCurtainInstantLockAsync),
+            ("T45_摄像头异常死帧识别与冷启动独占重试策略_纯绿过曝冻结全覆盖且不抢占外部通话", T45_CameraAnomalyDetection_UniformDeadFrozenAndColdStartRetryPolicyAsync)
         };
 
         int passed = 0;
@@ -2517,6 +2519,7 @@ internal static class SmartLockStateMachineTests
 
     private static async Task T43_CrossTrackEscalation_MouseInputDuringSlowScheduledOwnerCheckShowsCurtainAsync()
     {
+        // (A) 默认自适应阈值 800ms：300ms / 750ms 不弹罩，800ms 立即跨轨弹罩，主人通过后撤罩并归零空闲基线
         var slowScheduledTcs = new TaskCompletionSource<FaceDetectionResult>();
         var h = new FakeSmartLockHarness
         {
@@ -2524,30 +2527,290 @@ internal static class SmartLockStateMachineTests
         };
         SmartLockService.InstallTestHooksAndReset(h.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
 
-        // 达到 60s 触发轨道二定时认主巡检（挂起在 slowScheduledTcs）
         h.AdvanceSeconds(60);
         Task scheduledTask = SmartLockService.ProcessMonitorTickAsync();
-        Assert(SmartLockService.IsCheckingCamera && !h.CurtainActive, "定时巡检开始时不应弹罩");
+        Assert(SmartLockService.IsCheckingCamera && !h.CurtainActive, "A: 定时巡检开始时不应弹罩");
 
-        // 300ms (< 500ms) 内有人动鼠标：尚未达 500ms 延迟阈值，不弹罩
         h.AdvanceMilliseconds(300);
         h.SimulateUserInputNow();
         await SmartLockService.ProcessMonitorTickAsync();
-        Assert(!h.CurtainActive, "巡检耗时 < 500ms 时不应提前弹罩");
+        Assert(!h.CurtainActive, "A: 巡检耗时 300ms (< 默认自适应 800ms) 时不应提前弹罩");
 
-        // 再推进 250ms（累计 550ms >= 500ms）：因上次探测未篡改 LastKnownInputTick，本次立即跨轨升级弹罩
-        h.AdvanceMilliseconds(250);
+        h.AdvanceMilliseconds(450); // 累计 750ms (< 800ms)
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(!h.CurtainActive, "A: 巡检耗时 750ms (< 默认自适应 800ms) 时仍不应弹罩");
+
+        h.AdvanceMilliseconds(50); // 累计 800ms (>= 800ms)：因前面探测未篡改 LastKnownInputTick，本次立即跨轨升级弹罩
         await SmartLockService.ProcessMonitorTickAsync();
         Assert(h.CurtainActive && h.ShowCurtainVerifyingCalls == 1,
-            "轨道二巡检超 500ms 且中途有人动鼠标必须立即跨轨升级弹出 ShowCurtainVerifying");
+            "A: 轨道二巡检达默认自适应 800ms 且中途有人动鼠标必须立即跨轨升级弹出 ShowCurtainVerifying");
 
-        // 巡检返回原主人通过 -> finally 必须正常淡出撤罩且重置空闲基线
         slowScheduledTcs.SetResult(MakeOwnerResult(sim: 0.89, elapsedMs: 600));
         await scheduledTask;
         Assert(!h.CurtainActive && h.CurtainDismissCalls >= 1 && h.LockCallCount == 0,
-            "跨轨升级后主人验主通过必须正常撤罩且不锁屏");
+            "A: 跨轨升级后主人验主通过必须正常撤罩且不锁屏");
         Assert(SmartLockService.CurrentIdleSeconds == 0,
-            "巡检期间主人动键鼠通过后应正确感知 inputOccurredDuringCheck 并归零空闲基线");
+            "A: 巡检期间主人动键鼠通过后应正确感知 inputOccurredDuringCheck 并归零空闲基线");
+
+        // (B) 学到快识别后夹紧下限 500ms：499ms 不弹罩，500ms 立刻弹罩
+        var fastTcs = new TaskCompletionSource<FaceDetectionResult>();
+        var hFast = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => fastTcs.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(hFast.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+        SmartLockService.NotifyManualCameraCheckResult(MakeOwnerResult(sim: 0.85, elapsedMs: 250));
+        Assert(SmartLockService.GetEffectiveWakeCurtainDelayMs() == SmartLockService.WakeInputCurtainMinDelayMs,
+            "B: 学到快识别后自适应阈值应夹紧下限 500ms");
+
+        hFast.AdvanceSeconds(60);
+        Task fastTask = SmartLockService.ProcessMonitorTickAsync();
+        hFast.AdvanceMilliseconds(499);
+        hFast.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(!hFast.CurtainActive, "B: 499ms (< 500ms 下限) 时不应弹罩");
+        hFast.AdvanceMilliseconds(1); // 累计 500ms
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hFast.CurtainActive && hFast.ShowCurtainVerifyingCalls == 1, "B: 500ms 时必须跨轨弹罩");
+        fastTcs.SetResult(MakeOwnerResult(sim: 0.86, elapsedMs: 520));
+        await fastTask;
+        Assert(!hFast.CurtainActive, "B: 验主通过后必须撤罩");
+
+        // (C) 学到慢识别后硬封顶 1500ms（绝不允许超出）：暂停到期立即巡检途中打字，1499ms 不弹罩，1500ms 必弹罩，且验主通过日志标明「暂停到期立即巡检」
+        var pauseExpiryTcs = new TaskCompletionSource<FaceDetectionResult>();
+        var hCap = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => pauseExpiryTcs.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(hCap.BuildHooks(), CreateOwnerSettings(idleSec: 60, alertSec: 20, privacyCurtain: true));
+        for (int i = 0; i < 12; i++)
+        {
+            SmartLockService.NotifyManualCameraCheckResult(MakeOwnerResult(sim: 0.85, elapsedMs: 2800));
+        }
+        Assert(SmartLockService.GetEffectiveWakeCurtainDelayMs() == SmartLockService.WakeInputCurtainMaxDelayMs,
+            $"C: 慢识别学习后必须死守 1500ms 硬上限，实际={SmartLockService.GetEffectiveWakeCurtainDelayMs()}ms");
+
+        Assert(SmartLockService.PauseProtection(TimeSpan.FromMinutes(1)), "C: 限时暂停应成功");
+        hCap.AdvanceSeconds(60);
+        Task pauseExpiryTask = SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCheckingCamera && !hCap.CurtainActive, "C: 暂停到期应立即启动巡检且开始瞬间不弹罩");
+
+        hCap.AdvanceMilliseconds(1000);
+        hCap.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(!hCap.CurtainActive, "C: 暂停到期巡检 1000ms (< 自适应上限 1500ms) 内打字不应闪罩");
+
+        hCap.AdvanceMilliseconds(499); // 累计 1499ms
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(!hCap.CurtainActive, "C: 1499ms (< 1500ms) 时不应弹罩");
+
+        hCap.AdvanceMilliseconds(1); // 累计 1500ms
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hCap.CurtainActive && hCap.ShowCurtainVerifyingCalls == 1,
+            "C: 达到 1500ms 硬上限仍未认出主人时必须立刻弹罩兜底，绝不允许超时延长");
+
+        pauseExpiryTcs.SetResult(MakeOwnerResult(sim: 0.84, elapsedMs: 1520));
+        await pauseExpiryTask;
+        Assert(!hCap.CurtainActive && hCap.CurtainDismissCalls >= 1 && hCap.LockCallCount == 0,
+            "C: 暂停到期跨轨弹罩后主人通过必须撤罩且不锁屏");
+        Assert(SmartLockService.GetHistoryLogs().Any(l => l.Category == "验主通过" && l.Detail.Contains("暂停到期立即巡检")),
+            "C: 暂停到期巡检期间键鼠恢复的「验主通过」日志必须标明「暂停到期立即巡检」");
+    }
+
+    private static async Task T44_StrictNoFaceOnWakeInput_CurtainEnabledShielded3sReview_NoCurtainInstantLockAsync()
+    {
+        // (A) 严格模式 + 开启毛玻璃遮罩 + 动键鼠初检无人脸 -> 立即全屏遮屏进入 3 秒严格复核，认出主人后立刻撤罩
+        var monitorTcsA = new TaskCompletionSource<CountdownMonitorResult>();
+        var hA = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult()),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => monitorTcsA.Task
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            hA.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, alertSec: 20, strictNoFace: true, privacyCurtain: true));
+
+        hA.AdvanceSeconds(25);
+        hA.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+
+        Assert(SmartLockService.IsCountingDown &&
+               SmartLockService.GetRuntimeSnapshot().RemainingCountdownSeconds == SmartLockService.StrictWakeNoFaceReviewSeconds,
+            $"A: 严格模式+开遮罩遇动键鼠0人脸必须启动 {SmartLockService.StrictWakeNoFaceReviewSeconds}s 遮屏复核，实际 IsCountingDown={SmartLockService.IsCountingDown}, Remain={SmartLockService.GetRuntimeSnapshot().RemainingCountdownSeconds}");
+        Assert(hA.CurtainActive && hA.CurtainShowCountdownCalls == 1 && hA.LockCallCount == 0,
+            "A: 启动 3s 严格复核瞬间必须立刻全屏弹罩遮挡桌面且暂不锁屏");
+        Assert(SmartLockService.IsOwnerVerificationPending && SmartLockService.CurrentIdleSeconds >= 25,
+            "A: 严格遮屏复核期间必须维持认主待验防绕过且绝不提前归零空闲基线");
+        Assert(!SmartLockService.PauseProtection(TimeSpan.FromMinutes(10)),
+            "A: 严格遮屏复核期间绝不允许暂停守护");
+
+        hA.AdvanceMilliseconds(250);
+        Task pollTaskA = SmartLockService.ProcessMonitorTickAsync();
+        monitorTcsA.SetResult(new CountdownMonitorResult
+        {
+            CompletedByMatch = true,
+            FinalResult = MakeOwnerResult(sim: 0.72, elapsedMs: 650)
+        });
+        await pollTaskA;
+
+        Assert(!SmartLockService.IsCountingDown && !hA.CurtainActive && hA.LockCallCount == 0 && SmartLockService.CurrentIdleSeconds == 0,
+            "A: 3s 严格遮屏复核中确认原主人后必须立即撤罩、不锁屏并归零空闲基线");
+
+        // (B) 严格模式 + 开启毛玻璃遮罩 + 动键鼠初检无人脸 -> 3 秒复核到期仍未认出主人，绝不豁免必须保持遮罩锁屏
+        var hB = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult()),
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByDeadline = true,
+                FinalResult = MakeNoFaceResult()
+            })
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            hB.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, alertSec: 20, strictNoFace: true, privacyCurtain: true));
+
+        hB.AdvanceSeconds(30);
+        hB.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(SmartLockService.IsCountingDown && hB.CurtainActive && SmartLockService.GetRuntimeSnapshot().RemainingCountdownSeconds == 3,
+            "B: 严格模式+开遮罩应先进入 3s 遮屏复核");
+
+        hB.AdvanceSeconds(1);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hB.LockCallCount == 1 && hB.CurtainHoldingForLock && !SmartLockService.IsCountingDown,
+            "B: 3s 严格遮屏复核超时仍无人脸必须立即保持遮罩锁屏，绝不允许豁免");
+
+        // (C) 严格模式 + 未开毛玻璃遮罩 + 动键鼠初检无人脸 -> 无遮屏保护绝不暴露桌面，必须 0s 立即瞬锁
+        var hC = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => Task.FromResult(MakeNoFaceResult())
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            hC.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, alertSec: 20, strictNoFace: true, privacyCurtain: false));
+
+        hC.AdvanceSeconds(25);
+        hC.SimulateUserInputNow();
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hC.LockCallCount == 1 && !SmartLockService.IsCountingDown,
+            "C: 严格模式未开启隐私毛玻璃罩时，动键鼠未见正脸必须立即瞬锁防止桌面暴露");
+
+        // (D) 定时巡检途中伴随动键鼠且 0 人脸 + 严格模式 + 开启遮罩 -> 同样进入 3s 遮屏复核且超时必锁
+        var scheduledTcsD = new TaskCompletionSource<FaceDetectionResult>();
+        var hD = new FakeSmartLockHarness
+        {
+            OnDetectPresence = (_, _, _, _) => scheduledTcsD.Task,
+            OnMonitorCountdown = (_, _, _, _, _, _, _, _, _) => Task.FromResult(new CountdownMonitorResult
+            {
+                CompletedByDeadline = true,
+                FinalResult = MakeNoFaceResult()
+            })
+        };
+        SmartLockService.InstallTestHooksAndReset(
+            hD.BuildHooks(),
+            CreateOwnerSettings(idleSec: 60, alertSec: 20, strictNoFace: true, privacyCurtain: true));
+
+        hD.AdvanceSeconds(60);
+        Task scheduledTaskD = SmartLockService.ProcessMonitorTickAsync();
+        hD.AdvanceMilliseconds(200);
+        hD.SimulateUserInputNow();
+        scheduledTcsD.SetResult(MakeNoFaceResult());
+        await scheduledTaskD;
+
+        Assert(SmartLockService.IsCountingDown && hD.CurtainActive && SmartLockService.GetRuntimeSnapshot().RemainingCountdownSeconds == 3,
+            "D: 定时巡检期间伴随动键鼠且 0 人脸（严格+开遮罩）必须立即进入 3s 全屏遮屏复核");
+        hD.AdvanceSeconds(1);
+        await SmartLockService.ProcessMonitorTickAsync();
+        Assert(hD.LockCallCount == 1 && hD.CurtainHoldingForLock,
+            "D: 巡检动键鼠 3s 严格遮屏复核超时仍未认出主人必须保持遮罩锁屏");
+    }
+
+    private static Task T45_CameraAnomalyDetection_UniformDeadFrozenAndColdStartRetryPolicyAsync()
+    {
+        const int w = 64;
+        const int h = 64;
+
+        static byte[] MakeSolidBgra(byte r, byte g, byte b)
+        {
+            byte[] buf = new byte[w * h * 4];
+            for (int i = 0; i < buf.Length; i += 4)
+            {
+                buf[i] = b;
+                buf[i + 1] = g;
+                buf[i + 2] = r;
+                buf[i + 3] = 255;
+            }
+            return buf;
+        }
+
+        // 1. 纯黑帧 -> BlackOrObstructed
+        CameraFaceDetectionService.AnalyzeBgraFrameMetrics(MakeSolidBgra(0, 0, 0), w, h, out int blackLum, out int blackSpread, out ulong blackFp);
+        Assert(CameraFaceDetectionService.ClassifyFrameAnomaly(blackLum, blackSpread, 4, 1) == CameraFaceDetectionService.FrameAnomalyKind.BlackOrObstructed,
+            $"纯黑帧应识别为 BlackOrObstructed，实际 lum={blackLum}, spread={blackSpread}");
+
+        // 2. 全零 NV12 转 BGRA8 的纯绿死帧 (0, 136, 0 -> avg≈79, spread=0) -> UniformDeadFrame
+        CameraFaceDetectionService.AnalyzeBgraFrameMetrics(MakeSolidBgra(0, 136, 0), w, h, out int greenLum, out int greenSpread, out ulong greenFp);
+        Assert(greenLum > 32 && greenSpread == 0 && greenFp != blackFp,
+            $"全零 NV12 纯绿死帧期望亮度>32且跨度=0，实际 lum={greenLum}, spread={greenSpread}");
+        Assert(CameraFaceDetectionService.ClassifyFrameAnomaly(greenLum, greenSpread, 4, 1) == CameraFaceDetectionService.FrameAnomalyKind.UniformDeadFrame,
+            "全零 NV12 纯绿死帧必须识别为 UniformDeadFrame，绝不能被误判为正常无人画面");
+
+        // 3. 冷启动严重过曝纯白帧 -> UniformDeadFrame
+        CameraFaceDetectionService.AnalyzeBgraFrameMetrics(MakeSolidBgra(254, 254, 254), w, h, out int whiteLum, out int whiteSpread, out _);
+        Assert(CameraFaceDetectionService.ClassifyFrameAnomaly(whiteLum, whiteSpread, 4, 3) == CameraFaceDetectionService.FrameAnomalyKind.UniformDeadFrame,
+            "过曝纯白帧必须识别为 UniformDeadFrame");
+
+        // 4. 有纹路但连续 4 帧像素完全静止（指纹数=1）-> FrozenFrame；带传感器噪点（指纹数=4）-> None
+        Assert(CameraFaceDetectionService.ClassifyFrameAnomaly(110, 85, analyzedFrames: 4, uniqueFingerprints: 1) == CameraFaceDetectionService.FrameAnomalyKind.FrozenFrame,
+            "连续 4 帧完全相同的冻结画面必须识别为 FrozenFrame");
+        Assert(CameraFaceDetectionService.ClassifyFrameAnomaly(110, 85, analyzedFrames: 4, uniqueFingerprints: 4) == CameraFaceDetectionService.FrameAnomalyKind.None,
+            "带正常纹理与帧间变化的真实空景必须识别为 None");
+        Assert(CameraFaceDetectionService.ClassifyFrameAnomaly(12, 24, analyzedFrames: 4, uniqueFingerprints: 4) == CameraFaceDetectionService.FrameAnomalyKind.None,
+            "暗光真实空景不应误报为死帧");
+
+        // 5. ExclusiveControl 回退策略：冷启动0脸/纯色死帧/冻结帧允许重试；外部会议占用/物理纯黑遮挡/热态正常空景绝不乱重试
+        Assert(CameraFaceDetectionService.ShouldRetryWithExclusiveControl(
+                isSharedReadOnly: true, hasColorSource: true, proactiveSharedReadOnly: false,
+                CameraFaceDetectionService.CaptureAttemptStatus.Completed,
+                CameraFaceDetectionService.FrameAnomalyKind.UniformDeadFrame, nearFaceCount: 0, isColdStart: false),
+            "无外部占用时 SharedReadOnly 纯色死帧必须允许回退 ExclusiveControl 重试");
+        Assert(CameraFaceDetectionService.ShouldRetryWithExclusiveControl(
+                isSharedReadOnly: true, hasColorSource: true, proactiveSharedReadOnly: false,
+                CameraFaceDetectionService.CaptureAttemptStatus.Completed,
+                CameraFaceDetectionService.FrameAnomalyKind.FrozenFrame, nearFaceCount: 0, isColdStart: false),
+            "无外部占用时 SharedReadOnly 冻结帧必须允许回退 ExclusiveControl 重试");
+        Assert(CameraFaceDetectionService.ShouldRetryWithExclusiveControl(
+                isSharedReadOnly: true, hasColorSource: true, proactiveSharedReadOnly: false,
+                CameraFaceDetectionService.CaptureAttemptStatus.Completed,
+                CameraFaceDetectionService.FrameAnomalyKind.None, nearFaceCount: 0, isColdStart: true),
+            "无外部占用时睡眠冷启动 SharedReadOnly 首轮 0 脸必须允许回退 ExclusiveControl 切 720p 重试");
+        Assert(!CameraFaceDetectionService.ShouldRetryWithExclusiveControl(
+                isSharedReadOnly: true, hasColorSource: true, proactiveSharedReadOnly: true,
+                CameraFaceDetectionService.CaptureAttemptStatus.Completed,
+                CameraFaceDetectionService.FrameAnomalyKind.None, nearFaceCount: 0, isColdStart: true),
+            "检测到外部视频会议占用时绝不允许抢占 ExclusiveControl");
+        Assert(!CameraFaceDetectionService.ShouldRetryWithExclusiveControl(
+                isSharedReadOnly: true, hasColorSource: true, proactiveSharedReadOnly: false,
+                CameraFaceDetectionService.CaptureAttemptStatus.Completed,
+                CameraFaceDetectionService.FrameAnomalyKind.BlackOrObstructed, nearFaceCount: 0, isColdStart: true),
+            "物理隐私挡板纯黑遮挡不应浪费时间重试独占");
+        Assert(!CameraFaceDetectionService.ShouldRetryWithExclusiveControl(
+                isSharedReadOnly: true, hasColorSource: true, proactiveSharedReadOnly: false,
+                CameraFaceDetectionService.CaptureAttemptStatus.Completed,
+                CameraFaceDetectionService.FrameAnomalyKind.None, nearFaceCount: 0, isColdStart: false),
+            "热态正常无人画面不应触发多余独占重试");
+
+        // 6. 冷启动恢复判定边界
+        long nowTicks = new DateTime(2026, 12, 28, 10, 0, 0, DateTimeKind.Utc).Ticks;
+        long threeMinAgo = nowTicks - TimeSpan.FromMinutes(3).Ticks;
+        long twelveMinAgo = nowTicks - TimeSpan.FromMinutes(12).Ticks;
+        Assert(CameraFaceDetectionService.IsColdStartRecoveryNeeded(0, nowTicks, wakeOrUnlockFlag: false), "首次采集必须走冷启动加固");
+        Assert(CameraFaceDetectionService.IsColdStartRecoveryNeeded(twelveMinAgo, nowTicks, wakeOrUnlockFlag: false), "超过 10 分钟未用摄像头必须走冷启动加固");
+        Assert(CameraFaceDetectionService.IsColdStartRecoveryNeeded(threeMinAgo, nowTicks, wakeOrUnlockFlag: true), "睡眠唤醒/长锁解锁标记必须触发冷启动加固");
+        Assert(!CameraFaceDetectionService.IsColdStartRecoveryNeeded(threeMinAgo, nowTicks, wakeOrUnlockFlag: false), "3 分钟内健康采集且无唤醒标记应保持热态快路径");
+
+        return Task.CompletedTask;
     }
 }
 #endif

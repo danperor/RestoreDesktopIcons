@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Threading;
 using RestoreDesktopIcons.Models;
 
 namespace RestoreDesktopIcons.Services;
@@ -36,7 +37,7 @@ public readonly record struct CursorShakeParameters(
             MinSegmentDistance: 30,
             MinOscillationDistance: 240,
             MinTotalDistance: 260,
-            MinOscillationSpeed: 950,
+            MinOscillationSpeed: 720,
             MaxGapMs: 140),
 
         // 低灵敏：5 次折返（6 段），820ms 窗符合自然大幅甩动，高幅度与速度门槛强防误触
@@ -46,7 +47,7 @@ public readonly record struct CursorShakeParameters(
             MinSegmentDistance: 46,
             MinOscillationDistance: 480,
             MinTotalDistance: 540,
-            MinOscillationSpeed: 1080,
+            MinOscillationSpeed: 900,
             MaxGapMs: 195),
 
         // 标准（推荐默认）：4 次折返（5 段），700ms 窗确保自然手速稳定触发
@@ -56,7 +57,7 @@ public readonly record struct CursorShakeParameters(
             MinSegmentDistance: 36,
             MinOscillationDistance: 300,
             MinTotalDistance: 360,
-            MinOscillationSpeed: 980,
+            MinOscillationSpeed: 760,
             MaxGapMs: 175)
     };
 }
@@ -77,6 +78,213 @@ public enum CursorShakeEvent
 public readonly record struct CursorShakeSample(
     CursorShakeEvent Event,
     double Intensity);
+
+/// <summary>
+/// 晃动检测未达标或拦截原因位掩码（零堆分配，供热路径传递至低噪音诊断日志）。
+/// </summary>
+[Flags]
+public enum CursorShakeFailureFlags
+{
+    None = 0,
+    ReversalsTooFew = 1 << 0,
+    OscillationDistanceTooShort = 1 << 1,
+    TotalDistanceTooShort = 1 << 2,
+    SpeedTooLow = 1 << 3,
+    TortuosityTooLow = 1 << 4,
+    InCooldown = 1 << 5,
+    AlreadyConsumed = 1 << 6
+}
+
+/// <summary>
+/// 单次晃动评估诊断快照（零 Win32 / 零 UI 依赖，记录最佳候选轴与各项阈值对比）。
+/// </summary>
+public readonly record struct CursorShakeDiagnostics(
+    int AxisId,
+    bool Passed,
+    int Reversals,
+    int RequiredReversals,
+    double OscillationDistance,
+    int MinOscillationDistance,
+    double TotalDistance,
+    int MinTotalDistance,
+    double SpeedPerSecond,
+    int MinOscillationSpeed,
+    long LastReversalSeq,
+    CursorShakeFailureFlags FailureFlags)
+{
+    public string AxisName => AxisId switch
+    {
+        0 => "X",
+        1 => "Y",
+        2 => "Diag+",
+        3 => "Diag-",
+        4 => "2D",
+        _ => "None"
+    };
+
+    public string FormatFailureReasons()
+    {
+        if (Passed && FailureFlags == CursorShakeFailureFlags.None)
+            return "达标";
+
+        if (FailureFlags == CursorShakeFailureFlags.None)
+            return "未知";
+
+        var parts = new List<string>(5);
+        if ((FailureFlags & CursorShakeFailureFlags.InCooldown) != 0)
+            parts.Add("冷却期内");
+        if ((FailureFlags & CursorShakeFailureFlags.AlreadyConsumed) != 0)
+            parts.Add("折返已消费");
+        if ((FailureFlags & CursorShakeFailureFlags.ReversalsTooFew) != 0)
+            parts.Add("折返不足");
+        if ((FailureFlags & CursorShakeFailureFlags.OscillationDistanceTooShort) != 0)
+            parts.Add("振荡距离不足");
+        if ((FailureFlags & CursorShakeFailureFlags.TotalDistanceTooShort) != 0)
+            parts.Add("总位移不足");
+        if ((FailureFlags & CursorShakeFailureFlags.SpeedTooLow) != 0)
+            parts.Add("速度不足");
+        if ((FailureFlags & CursorShakeFailureFlags.TortuosityTooLow) != 0)
+            parts.Add("曲折度不足");
+
+        return parts.Count > 0 ? string.Join('+', parts) : "未达标";
+    }
+}
+
+/// <summary>
+/// 低噪音准触发诊断峰值追踪器（零 Win32 / 零 UI 依赖）：
+/// 仅在检测到 Reversals >= 2 且未消费时暂存当前晃动尝试的最高进度峰值，
+/// 待本次尝试真正断链结束（超过冲刷延迟）或被按键清样时才一次性吐出，避免成功晃动中途刷出噪音日志。
+/// </summary>
+public sealed class CursorShakeNearMissTracker
+{
+    public const int MinDiagnosticReversals = 2;
+
+    private bool _hasPending;
+    private CursorShakeDiagnostics _peak;
+    private long _lastUpdateMs = long.MinValue;
+    private long _lastPeakSeq;
+
+    public bool HasPending => _hasPending;
+    public CursorShakeDiagnostics PendingPeak => _peak;
+    public long LastUpdateMs => _lastUpdateMs;
+
+    /// <summary>
+    /// 观察一条未触发评估结果；若此前已存在超时断链的未触发尝试，则通过 expiredPeak 吐出。
+    /// 返回 true 表示当前存在待延时冲刷的准触发峰值。
+    /// </summary>
+    public bool ObserveNonTrigger(
+        long nowMs,
+        in CursorShakeDiagnostics diag,
+        int maxGapMs,
+        out CursorShakeDiagnostics expiredPeak,
+        out bool hasExpiredPeak)
+    {
+        expiredPeak = default;
+        hasExpiredPeak = false;
+
+        if (_hasPending && _lastUpdateMs != long.MinValue && nowMs - _lastUpdateMs > maxGapMs)
+        {
+            expiredPeak = _peak;
+            hasExpiredPeak = true;
+            Clear();
+        }
+
+        if (!IsTrackableNearMiss(in diag))
+        {
+            return _hasPending;
+        }
+
+        if (!_hasPending || IsBetterPeak(in diag, in _peak) || diag.LastReversalSeq > _lastPeakSeq)
+        {
+            _peak = diag;
+            _lastPeakSeq = diag.LastReversalSeq;
+            _lastUpdateMs = nowMs;
+            _hasPending = true;
+        }
+
+        return _hasPending;
+    }
+
+    /// <summary>
+    /// 延时冲刷检查：若距最近一次准触发进展已满 flushDelayMs，则吐出并清空峰值。
+    /// </summary>
+    public bool TryFlushIfIdle(long nowMs, int flushDelayMs, out CursorShakeDiagnostics peak)
+    {
+        if (_hasPending && _lastUpdateMs != long.MinValue && nowMs - _lastUpdateMs >= flushDelayMs)
+        {
+            peak = _peak;
+            Clear();
+            return true;
+        }
+
+        peak = default;
+        return false;
+    }
+
+    /// <summary>
+    /// 按键清样前提取当前已累积的准触发峰值（仅当达准触发门槛时返回 true，避免日常点击刷屏）。
+    /// </summary>
+    public bool TryConsumeOnButtonDiscard(
+        in CursorShakeDiagnostics currentDiag,
+        out CursorShakeDiagnostics peak)
+    {
+        bool hasCandidate = _hasPending;
+        CursorShakeDiagnostics best = _peak;
+
+        if (IsTrackableNearMiss(in currentDiag))
+        {
+            if (!hasCandidate || IsBetterPeak(in currentDiag, in best))
+            {
+                best = currentDiag;
+                hasCandidate = true;
+            }
+        }
+
+        Clear();
+        if (hasCandidate)
+        {
+            peak = best;
+            return true;
+        }
+
+        peak = default;
+        return false;
+    }
+
+    public void Clear()
+    {
+        _hasPending = false;
+        _peak = default;
+        _lastUpdateMs = long.MinValue;
+        _lastPeakSeq = 0;
+    }
+
+    private static bool IsTrackableNearMiss(in CursorShakeDiagnostics diag)
+    {
+        if (diag.Passed ||
+            diag.Reversals < MinDiagnosticReversals ||
+            (diag.FailureFlags & (CursorShakeFailureFlags.AlreadyConsumed | CursorShakeFailureFlags.InCooldown)) != 0)
+        {
+            return false;
+        }
+
+        // >= 3 次折返一律记录；2 次折返仅在具备明显振荡幅度或速度时记录，过滤日常慢速办公移动噪音
+        if (diag.Reversals >= 3)
+            return true;
+
+        return diag.OscillationDistance >= diag.MinOscillationDistance * 0.75 ||
+               diag.SpeedPerSecond >= diag.MinOscillationSpeed * 0.85;
+    }
+
+    private static bool IsBetterPeak(in CursorShakeDiagnostics candidate, in CursorShakeDiagnostics current)
+    {
+        if (candidate.Reversals != current.Reversals)
+            return candidate.Reversals > current.Reversals;
+        if (Math.Abs(candidate.OscillationDistance - current.OscillationDistance) > 0.5)
+            return candidate.OscillationDistance > current.OscillationDistance;
+        return candidate.SpeedPerSecond > current.SpeedPerSecond + 1.0;
+    }
+}
 
 /// <summary>
 /// 光标放大定位浮层动画状态
@@ -139,11 +347,13 @@ public sealed class CursorDeltaCalibrator
     private const double MinScreenDipForCalibration = 10.0;
     private const double MinDirectionCosine = 0.80;
     private const double MinRawSpeedForCalibration = 600.0;
-    private const double MinScreenDipSpeedForCalibration = 250.0;
+    private const double MinScreenDipSpeedForCalibration = 500.0;
     private const int DefaultDpiBucket = 100;
 
     private readonly Dictionary<int, (double Gain, bool HasCalibrated)> _gainByDpiBucket = new();
     private int _activeDpiBucket = DefaultDpiBucket;
+    private double _currentGainSnapshot = 1.0;
+    private bool _hasCalibratedSnapshot;
     private long _windowStartMs = long.MinValue;
     private int _startCursorPhysX;
     private int _startCursorPhysY;
@@ -156,13 +366,15 @@ public sealed class CursorDeltaCalibrator
     private double _remX;
     private double _remY;
 
-    public double CurrentGain => GetActiveBucketState().Gain;
-    public bool HasCalibrated => GetActiveBucketState().HasCalibrated;
+    public double CurrentGain => Volatile.Read(ref _currentGainSnapshot);
+    public bool HasCalibrated => Volatile.Read(ref _hasCalibratedSnapshot);
 
     public void Reset()
     {
         _gainByDpiBucket.Clear();
         _activeDpiBucket = DefaultDpiBucket;
+        Volatile.Write(ref _currentGainSnapshot, 1.0);
+        Volatile.Write(ref _hasCalibratedSnapshot, false);
         ResetWindow();
         _remX = 0.0;
         _remY = 0.0;
@@ -215,6 +427,9 @@ public sealed class CursorDeltaCalibrator
         double sy = dpiScaleY > 0.1 && double.IsFinite(dpiScaleY) ? dpiScaleY : 1.0;
         int bucket = ComputeDpiBucket(sx, sy);
         _activeDpiBucket = bucket;
+        var activeState = GetActiveBucketState();
+        Volatile.Write(ref _currentGainSnapshot, activeState.Gain);
+        Volatile.Write(ref _hasCalibratedSnapshot, activeState.HasCalibrated);
 
         if (_windowStartMs == long.MinValue)
         {
@@ -276,6 +491,8 @@ public sealed class CursorDeltaCalibrator
                         ? (prevGain * 0.80 + observed * 0.20)
                         : (prevGain * 0.50 + observed * 0.50);
                     _gainByDpiBucket[bucket] = (nextGain, true);
+                    Volatile.Write(ref _currentGainSnapshot, nextGain);
+                    Volatile.Write(ref _hasCalibratedSnapshot, true);
                 }
             }
         }
@@ -326,6 +543,11 @@ public sealed class CursorShakeDetector
     private const int KeepAliveMaxGapFloorMs = 220;
     private const double DiagonalSegmentMultiplier = 1.15;
     private const double InvSqrt2 = 0.7071067811865476;
+    private const double LeaveResetJitterThreshold = 6.0;
+    private const int LeaveResetPauseMs = 50;
+    private const double HighEnergyFastPathOscMultiplier = 2.0;
+    private const double HighEnergyFastPathSpeedMultiplier = 2.2;
+    private const double HighEnergyFastPathMinSymmetry = 0.55;
 
     private enum AxisKind
     {
@@ -343,12 +565,14 @@ public sealed class CursorShakeDetector
         int Dy);
 
     private readonly record struct AxisEvaluation(
+        int AxisId,
         bool Passed,
         int Reversals,
         double OscillationDistance,
         double TotalDistance,
         double SpeedPerSecond,
-        long LastReversalSeq);
+        long LastReversalSeq,
+        CursorShakeFailureFlags FailureFlags);
 
     private readonly List<MoveSample> _samples = new(220);
     private CursorShakeSensitivity _sensitivity;
@@ -385,6 +609,7 @@ public sealed class CursorShakeDetector
     public CursorShakeParameters Parameters => _parameters;
     public long CooldownUntilMs => _cooldownUntilMs;
     public double LastShakeIntensity { get; private set; }
+    public CursorShakeDiagnostics LastDiagnostics { get; private set; }
 
     /// <summary>
     /// 当前窗口内已合桶的采样数量（供单元测试验证高频鼠标合桶上限）。
@@ -415,7 +640,22 @@ public sealed class CursorShakeDetector
 
         // 冷却期内丢弃尾震样本，防止缩回完成后惯性二次弹起
         if (!isCurrentlyActive && timestampMs < _cooldownUntilMs)
+        {
+            LastDiagnostics = new CursorShakeDiagnostics(
+                AxisId: -1,
+                Passed: false,
+                Reversals: 0,
+                RequiredReversals: _parameters.RequiredReversals,
+                OscillationDistance: 0.0,
+                MinOscillationDistance: _parameters.MinOscillationDistance,
+                TotalDistance: 0.0,
+                MinTotalDistance: _parameters.MinTotalDistance,
+                SpeedPerSecond: 0.0,
+                MinOscillationSpeed: _parameters.MinOscillationSpeed,
+                LastReversalSeq: 0,
+                FailureFlags: CursorShakeFailureFlags.InCooldown);
             return new CursorShakeSample(CursorShakeEvent.None, 0.0);
+        }
 
         AppendOrCoalesceSample(timestampMs, dx, dy);
         TrimExpiredSamples(timestampMs);
@@ -426,19 +666,36 @@ public sealed class CursorShakeDetector
         double orthoMinSeg = _parameters.MinSegmentDistance;
         double diagMinSeg = Math.Ceiling(_parameters.MinSegmentDistance * DiagonalSegmentMultiplier);
 
+        AxisEvaluation evalX = EvaluateAxis(AxisKind.X, orthoMinSeg, effectiveMaxGapMs);
+        AxisEvaluation evalY = EvaluateAxis(AxisKind.Y, orthoMinSeg, effectiveMaxGapMs);
+        AxisEvaluation evalDiagPos = EvaluateAxis(AxisKind.DiagPos, diagMinSeg, effectiveMaxGapMs);
+        AxisEvaluation evalDiagNeg = EvaluateAxis(AxisKind.DiagNeg, diagMinSeg, effectiveMaxGapMs);
+        AxisEvaluation eval2D = EvaluateTortuosity2D(effectiveMaxGapMs);
+
         AxisEvaluation best = default;
-        PickBetterPassingAxis(ref best, EvaluateAxis(AxisKind.X, orthoMinSeg, effectiveMaxGapMs));
-        PickBetterPassingAxis(ref best, EvaluateAxis(AxisKind.Y, orthoMinSeg, effectiveMaxGapMs));
-        PickBetterPassingAxis(ref best, EvaluateAxis(AxisKind.DiagPos, diagMinSeg, effectiveMaxGapMs));
-        PickBetterPassingAxis(ref best, EvaluateAxis(AxisKind.DiagNeg, diagMinSeg, effectiveMaxGapMs));
-        PickBetterPassingAxis(ref best, EvaluateTortuosity2D(effectiveMaxGapMs));
+        PickBetterPassingAxis(ref best, evalX);
+        PickBetterPassingAxis(ref best, evalY);
+        PickBetterPassingAxis(ref best, evalDiagPos);
+        PickBetterPassingAxis(ref best, evalDiagNeg);
+        PickBetterPassingAxis(ref best, eval2D);
 
         if (!best.Passed)
+        {
+            AxisEvaluation bestDiag = evalX;
+            PickBetterDiagnosticAxis(ref bestDiag, evalY);
+            PickBetterDiagnosticAxis(ref bestDiag, evalDiagPos);
+            PickBetterDiagnosticAxis(ref bestDiag, evalDiagNeg);
+            PickBetterDiagnosticAxis(ref bestDiag, eval2D);
+            LastDiagnostics = CreateDiagnostics(bestDiag, bestDiag.FailureFlags, passedOverride: false);
             return new CursorShakeSample(CursorShakeEvent.None, 0.0);
+        }
 
         // 铁律：已消费过的历史折返绝不允许再次触发或保活
         if (best.LastReversalSeq <= _lastConsumedReversalSeq)
+        {
+            LastDiagnostics = CreateDiagnostics(best, CursorShakeFailureFlags.AlreadyConsumed, passedOverride: false);
             return new CursorShakeSample(CursorShakeEvent.None, 0.0);
+        }
 
         _prevConsumedReversalSeq = _lastConsumedReversalSeq;
         _lastConsumedReversalSeq = best.LastReversalSeq;
@@ -453,6 +710,7 @@ public sealed class CursorShakeDetector
             0.35,
             1.0);
         LastShakeIntensity = intensity;
+        LastDiagnostics = CreateDiagnostics(best, CursorShakeFailureFlags.None, passedOverride: true);
 
         return new CursorShakeSample(
             isCurrentlyActive ? CursorShakeEvent.KeepAlive : CursorShakeEvent.Triggered,
@@ -544,6 +802,7 @@ public sealed class CursorShakeDetector
         _lastConfirmedReversalMs = long.MinValue;
         _prevConfirmedReversalMs = long.MinValue;
         LastShakeIntensity = 0.0;
+        LastDiagnostics = default;
     }
 
     private void AppendOrCoalesceSample(long timestampMs, int dx, int dy)
@@ -597,6 +856,7 @@ public sealed class CursorShakeDetector
         double strokeStart = 0.0;
         double extreme = 0.0;
         long extremeMs = long.MinValue;
+        long leaveExtremeMs = long.MinValue;
         long firstPeakMs = long.MinValue;
         double postPeakDist = 0.0;
         int reversals = 0;
@@ -605,6 +865,7 @@ public sealed class CursorShakeDetector
         long lastReversalSeq = 0;
 
         long prevSampleEndMs = long.MinValue;
+        long prevAxisSampleEndMs = long.MinValue;
         long chainStartMs = long.MinValue;
         long chainEndMs = long.MinValue;
 
@@ -621,12 +882,14 @@ public sealed class CursorShakeDetector
                 strokeStart = 0.0;
                 extreme = 0.0;
                 extremeMs = long.MinValue;
+                leaveExtremeMs = long.MinValue;
                 firstPeakMs = long.MinValue;
                 postPeakDist = 0.0;
                 reversals = 0;
                 posDist = 0.0;
                 negDist = 0.0;
                 lastReversalSeq = 0;
+                prevAxisSampleEndMs = long.MinValue;
                 chainStartMs = long.MinValue;
                 chainEndMs = long.MinValue;
             }
@@ -642,6 +905,11 @@ public sealed class CursorShakeDetector
 
             if (Math.Abs(d) < 1e-6)
                 continue;
+
+            long axisGapMs = prevAxisSampleEndMs != long.MinValue
+                ? sample.StartTimestampMs - prevAxisSampleEndMs
+                : 0;
+            prevAxisSampleEndMs = sample.EndTimestampMs;
 
             if (chainStartMs == long.MinValue)
             {
@@ -662,6 +930,7 @@ public sealed class CursorShakeDetector
                     strokeStart = minPos;
                     extreme = pos;
                     extremeMs = sample.EndTimestampMs;
+                    leaveExtremeMs = long.MinValue;
                 }
                 else if (maxPos - pos >= minSegmentDistance)
                 {
@@ -669,6 +938,7 @@ public sealed class CursorShakeDetector
                     strokeStart = maxPos;
                     extreme = pos;
                     extremeMs = sample.EndTimestampMs;
+                    leaveExtremeMs = long.MinValue;
                 }
             }
             else if (confirmedDir > 0)
@@ -677,26 +947,48 @@ public sealed class CursorShakeDetector
                 {
                     extreme = pos;
                     extremeMs = sample.EndTimestampMs;
+                    leaveExtremeMs = long.MinValue;
                 }
-                else if (extreme - pos >= minSegmentDistance)
+                else
                 {
-                    double finishedLen = extreme - strokeStart;
-                    posDist += finishedLen;
-                    if (reversals == 0)
+                    double retraceBefore = extreme - (pos - d);
+                    double retrace = extreme - pos;
+                    // 若到达极值后先有轻微手部停稳微颤再短暂停顿（<= maxGapMs），重新起晃时重锚离峰时刻，防止停顿稀释爆发速度
+                    if (leaveExtremeMs != long.MinValue &&
+                        d < 0 &&
+                        retraceBefore <= LeaveResetJitterThreshold &&
+                        axisGapMs >= LeaveResetPauseMs)
                     {
-                        firstPeakMs = extremeMs != long.MinValue ? extremeMs : sample.StartTimestampMs;
-                    }
-                    else
-                    {
-                        postPeakDist += finishedLen;
+                        leaveExtremeMs = sample.StartTimestampMs;
                     }
 
-                    reversals++;
-                    lastReversalSeq = sample.Seq;
-                    confirmedDir = -1;
-                    strokeStart = extreme;
-                    extreme = pos;
-                    extremeMs = sample.EndTimestampMs;
+                    if (retrace >= minSegmentDistance)
+                    {
+                        double finishedLen = extreme - strokeStart;
+                        posDist += finishedLen;
+                        if (reversals == 0)
+                        {
+                            firstPeakMs = leaveExtremeMs != long.MinValue
+                                ? leaveExtremeMs
+                                : (extremeMs != long.MinValue ? extremeMs : sample.StartTimestampMs);
+                        }
+                        else
+                        {
+                            postPeakDist += finishedLen;
+                        }
+
+                        reversals++;
+                        lastReversalSeq = sample.Seq;
+                        confirmedDir = -1;
+                        strokeStart = extreme;
+                        extreme = pos;
+                        extremeMs = sample.EndTimestampMs;
+                        leaveExtremeMs = long.MinValue;
+                    }
+                    else if (d < 0 && leaveExtremeMs == long.MinValue)
+                    {
+                        leaveExtremeMs = sample.StartTimestampMs;
+                    }
                 }
             }
             else
@@ -705,26 +997,47 @@ public sealed class CursorShakeDetector
                 {
                     extreme = pos;
                     extremeMs = sample.EndTimestampMs;
+                    leaveExtremeMs = long.MinValue;
                 }
-                else if (pos - extreme >= minSegmentDistance)
+                else
                 {
-                    double finishedLen = strokeStart - extreme;
-                    negDist += finishedLen;
-                    if (reversals == 0)
+                    double retraceBefore = (pos - d) - extreme;
+                    double retrace = pos - extreme;
+                    if (leaveExtremeMs != long.MinValue &&
+                        d > 0 &&
+                        retraceBefore <= LeaveResetJitterThreshold &&
+                        axisGapMs >= LeaveResetPauseMs)
                     {
-                        firstPeakMs = extremeMs != long.MinValue ? extremeMs : sample.StartTimestampMs;
-                    }
-                    else
-                    {
-                        postPeakDist += finishedLen;
+                        leaveExtremeMs = sample.StartTimestampMs;
                     }
 
-                    reversals++;
-                    lastReversalSeq = sample.Seq;
-                    confirmedDir = 1;
-                    strokeStart = extreme;
-                    extreme = pos;
-                    extremeMs = sample.EndTimestampMs;
+                    if (retrace >= minSegmentDistance)
+                    {
+                        double finishedLen = strokeStart - extreme;
+                        negDist += finishedLen;
+                        if (reversals == 0)
+                        {
+                            firstPeakMs = leaveExtremeMs != long.MinValue
+                                ? leaveExtremeMs
+                                : (extremeMs != long.MinValue ? extremeMs : sample.StartTimestampMs);
+                        }
+                        else
+                        {
+                            postPeakDist += finishedLen;
+                        }
+
+                        reversals++;
+                        lastReversalSeq = sample.Seq;
+                        confirmedDir = 1;
+                        strokeStart = extreme;
+                        extreme = pos;
+                        extremeMs = sample.EndTimestampMs;
+                        leaveExtremeMs = long.MinValue;
+                    }
+                    else if (d > 0 && leaveExtremeMs == long.MinValue)
+                    {
+                        leaveExtremeMs = sample.StartTimestampMs;
+                    }
                 }
             }
         }
@@ -744,34 +1057,57 @@ public sealed class CursorShakeDetector
 
         double totalDistance = posDist + negDist;
         double oscillationDistance = 2.0 * Math.Min(posDist, negDist);
-        long activeSpanMs = chainStartMs == long.MinValue
-            ? 60
-            : Math.Max(60, chainEndMs - chainStartMs);
-        double fullChainSpeed = oscillationDistance * 1000.0 / activeSpanMs;
-
-        // 首次反转峰值之后的爆发速度：彻底消除“先慢移找光标再猛晃”时的均速稀释
-        double postPeakSpeed = 0.0;
+        double speedPerSecond;
         if (firstPeakMs != long.MinValue && reversals > 0)
         {
             long postPeakSpanMs = Math.Max(60, chainEndMs - firstPeakMs);
             double balancedPostPeak = Math.Min(postPeakDist, oscillationDistance);
-            postPeakSpeed = balancedPostPeak * 1000.0 / postPeakSpanMs;
+            speedPerSecond = balancedPostPeak * 1000.0 / postPeakSpanMs;
         }
-        double speedPerSecond = Math.Max(fullChainSpeed, postPeakSpeed);
+        else
+        {
+            long activeSpanMs = chainStartMs == long.MinValue
+                ? 60
+                : Math.Max(60, chainEndMs - chainStartMs);
+            speedPerSecond = oscillationDistance * 1000.0 / activeSpanMs;
+        }
 
-        bool passed =
-            reversals >= _parameters.RequiredReversals &&
-            oscillationDistance >= _parameters.MinOscillationDistance &&
+        // 高能量快晃直通判定（仅 Normal/Low，严禁放宽至 < 3 次折返）：
+        // 真实“左右快晃两下”（4 段 = 3 次折返）若振幅达 2.0x、速度达 2.2x 且往返对称度 >= 0.55，
+        // 属于极其明确的刻意晃动（远高于日常办公 3 折返上限），无需再多甩半下即可首晃即出。
+        bool fastPathPassed =
+            _parameters.RequiredReversals >= 4 &&
+            reversals >= _parameters.RequiredReversals - 1 &&
+            oscillationDistance >= _parameters.MinOscillationDistance * HighEnergyFastPathOscMultiplier &&
             totalDistance >= _parameters.MinTotalDistance &&
-            speedPerSecond >= _parameters.MinOscillationSpeed;
+            speedPerSecond >= _parameters.MinOscillationSpeed * HighEnergyFastPathSpeedMultiplier &&
+            totalDistance > 1e-3 &&
+            oscillationDistance >= totalDistance * HighEnergyFastPathMinSymmetry;
+
+        CursorShakeFailureFlags failureFlags = CursorShakeFailureFlags.None;
+        if (!fastPathPassed)
+        {
+            if (reversals < _parameters.RequiredReversals)
+                failureFlags |= CursorShakeFailureFlags.ReversalsTooFew;
+            if (oscillationDistance < _parameters.MinOscillationDistance)
+                failureFlags |= CursorShakeFailureFlags.OscillationDistanceTooShort;
+            if (totalDistance < _parameters.MinTotalDistance)
+                failureFlags |= CursorShakeFailureFlags.TotalDistanceTooShort;
+            if (speedPerSecond < _parameters.MinOscillationSpeed)
+                failureFlags |= CursorShakeFailureFlags.SpeedTooLow;
+        }
+
+        bool passed = fastPathPassed || failureFlags == CursorShakeFailureFlags.None;
 
         return new AxisEvaluation(
+            (int)axis,
             passed,
             reversals,
             oscillationDistance,
             totalDistance,
             speedPerSecond,
-            lastReversalSeq);
+            lastReversalSeq,
+            failureFlags);
     }
 
     /// <summary>
@@ -896,22 +1232,48 @@ public sealed class CursorShakeDetector
         }
         double speedPerSecond = Math.Max(fullSpeed, postTurnSpeed);
 
-        bool passed =
-            diag >= _parameters.MinSegmentDistance * 1.4 &&
-            turns >= _parameters.RequiredReversals &&
-            tortuosity >= _parameters.RequiredReversals * 0.95 &&
-            effectiveOsc >= _parameters.MinOscillationDistance &&
-            pathLen >= _parameters.MinTotalDistance &&
-            speedPerSecond >= _parameters.MinOscillationSpeed;
+        CursorShakeFailureFlags failureFlags = CursorShakeFailureFlags.None;
+        if (turns < _parameters.RequiredReversals)
+            failureFlags |= CursorShakeFailureFlags.ReversalsTooFew;
+        if (effectiveOsc < _parameters.MinOscillationDistance)
+            failureFlags |= CursorShakeFailureFlags.OscillationDistanceTooShort;
+        if (pathLen < _parameters.MinTotalDistance)
+            failureFlags |= CursorShakeFailureFlags.TotalDistanceTooShort;
+        if (speedPerSecond < _parameters.MinOscillationSpeed)
+            failureFlags |= CursorShakeFailureFlags.SpeedTooLow;
+        if (diag < _parameters.MinSegmentDistance * 1.4 || tortuosity < _parameters.RequiredReversals * 0.95)
+            failureFlags |= CursorShakeFailureFlags.TortuosityTooLow;
+
+        bool passed = failureFlags == CursorShakeFailureFlags.None;
 
         return new AxisEvaluation(
+            4,
             passed,
             turns,
             effectiveOsc,
             pathLen,
             speedPerSecond,
-            lastTurnSeq);
+            lastTurnSeq,
+            failureFlags);
     }
+
+    private CursorShakeDiagnostics CreateDiagnostics(
+        in AxisEvaluation eval,
+        CursorShakeFailureFlags failureFlags,
+        bool passedOverride) =>
+        new(
+            eval.AxisId,
+            passedOverride,
+            eval.Reversals,
+            _parameters.RequiredReversals,
+            eval.OscillationDistance,
+            _parameters.MinOscillationDistance,
+            eval.TotalDistance,
+            _parameters.MinTotalDistance,
+            eval.SpeedPerSecond,
+            _parameters.MinOscillationSpeed,
+            eval.LastReversalSeq,
+            failureFlags);
 
     private static void PickBetterPassingAxis(ref AxisEvaluation best, AxisEvaluation candidate)
     {
@@ -922,6 +1284,32 @@ public sealed class CursorShakeDetector
             candidate.LastReversalSeq > best.LastReversalSeq ||
             (candidate.LastReversalSeq == best.LastReversalSeq &&
              candidate.OscillationDistance > best.OscillationDistance))
+        {
+            best = candidate;
+        }
+    }
+
+    private static void PickBetterDiagnosticAxis(ref AxisEvaluation best, AxisEvaluation candidate)
+    {
+        if (candidate.Reversals != best.Reversals)
+        {
+            if (candidate.Reversals > best.Reversals)
+            {
+                best = candidate;
+            }
+            return;
+        }
+
+        if (Math.Abs(candidate.OscillationDistance - best.OscillationDistance) > 0.5)
+        {
+            if (candidate.OscillationDistance > best.OscillationDistance)
+            {
+                best = candidate;
+            }
+            return;
+        }
+
+        if (candidate.SpeedPerSecond > best.SpeedPerSecond)
         {
             best = candidate;
         }

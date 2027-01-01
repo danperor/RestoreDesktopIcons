@@ -54,6 +54,8 @@ public sealed unsafe class RawMouseInputWatcher : IDisposable
     private bool _disposed;
 
     public bool IsRunning => _isRegistered && _workerThread is { IsAlive: true };
+    internal double CurrentCalibrationGain => _calibrator.CurrentGain;
+    internal bool HasCalibratedGain => _calibrator.HasCalibrated;
 
     /// <summary>
     /// 纯解析过滤函数（供单元测试 C08 直接校验绝对坐标帧过滤与按键标志识别）。

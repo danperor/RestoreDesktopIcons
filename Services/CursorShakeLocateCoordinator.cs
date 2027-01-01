@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Windows.Threading;
@@ -26,16 +27,23 @@ public static class CursorShakeLocateCoordinator
     private const int FullscreenRecheckIntervalMs = 200;
     private const long SessionLockSelfHealIntervalMs = 1000;
     private const long SuppressLogIntervalMs = 2000;
+    private const long NearMissLogIntervalMs = 2000;
+    private const long ButtonDiscardLogIntervalMs = 2000;
+    private const long TriggerSuccessLogIntervalMs = 800;
+    private const int NearMissFlushExtraMs = 65;
 
     private static readonly object StateLock = new();
     private static readonly object OverlayLifecycleLock = new();
+    private static readonly object NearMissTimerLock = new();
     private static readonly CursorShakeDetector Detector = new();
+    private static readonly CursorShakeNearMissTracker NearMissTracker = new();
     private static readonly CursorMagnifierAnimator Animator = new();
 
     private static RawMouseInputWatcher? _watcher;
     private static Thread? _overlayThread;
     private static Dispatcher? _overlayDispatcher;
     private static CursorMagnifierWindow? _overlayWindow;
+    private static System.Threading.Timer? _nearMissFlushTimer;
     private static volatile bool _isInitialized;
     private static volatile bool _isEnabled = true;
     private static CursorShakeSensitivity _sensitivity = CursorShakeSensitivity.Normal;
@@ -45,6 +53,9 @@ public static class CursorShakeLocateCoordinator
     private static long _lastFullscreenCheckMs;
     private static long _lastSessionLockSelfHealMs = long.MinValue;
     private static long _lastSuppressLogMs = long.MinValue;
+    private static long _lastNearMissLogMs = long.MinValue;
+    private static long _lastButtonDiscardLogMs = long.MinValue;
+    private static long _lastTriggerSuccessLogMs = long.MinValue;
     private static bool _shrinkCooldownArmed;
 
     /// <summary>
@@ -80,7 +91,9 @@ public static class CursorShakeLocateCoordinator
             lock (StateLock)
             {
                 Detector.Sensitivity = normalized;
+                NearMissTracker.Clear();
             }
+            DisarmNearMissFlushTimer();
             SaveCurrentSettings();
             StateChanged?.Invoke();
             AppLogger.Info($"[CursorShake] 已切换灵敏度为: {normalized}");
@@ -151,11 +164,16 @@ public static class CursorShakeLocateCoordinator
 
         StopWatcher();
         DestroyOverlayThread();
+        DisposeNearMissFlushTimer();
         Interlocked.Exchange(ref _lastSessionLockSelfHealMs, long.MinValue);
         Interlocked.Exchange(ref _lastSuppressLogMs, long.MinValue);
+        Interlocked.Exchange(ref _lastNearMissLogMs, long.MinValue);
+        Interlocked.Exchange(ref _lastButtonDiscardLogMs, long.MinValue);
+        Interlocked.Exchange(ref _lastTriggerSuccessLogMs, long.MinValue);
         lock (StateLock)
         {
             Detector.Reset();
+            NearMissTracker.Clear();
             Animator.HideImmediate();
             _shrinkCooldownArmed = false;
         }
@@ -312,8 +330,10 @@ public static class CursorShakeLocateCoordinator
                 lock (StateLock)
                 {
                     Detector.Reset();
+                    NearMissTracker.Clear();
                     _shrinkCooldownArmed = false;
                 }
+                DisarmNearMissFlushTimer();
                 AppLogger.Info("[CursorShake] 检测到会话已解锁但漏发 SessionUnlock，已自动自愈恢复晃动定位");
             }
             else
@@ -325,42 +345,86 @@ public static class CursorShakeLocateCoordinator
         // 避让 1 前置：鼠标按键按住期间（画图/拖拽/框选）直接丢弃样本，防松手误触
         if (IsAnyMouseButtonPressed())
         {
+            bool hasButtonDiscardDiag;
+            CursorShakeDiagnostics discardDiag = default;
             lock (StateLock)
             {
+                hasButtonDiscardDiag = !Animator.IsVisible &&
+                    NearMissTracker.TryConsumeOnButtonDiscard(Detector.LastDiagnostics, out discardDiag);
                 Detector.DiscardSamples();
+            }
+            if (hasButtonDiscardDiag)
+            {
+                DisarmNearMissFlushTimer();
+                LogButtonDiscardRateLimited(nowMs, "鼠标按键按住", discardDiag);
             }
             return;
         }
 
         CursorShakeSample sample;
+        CursorShakeDiagnostics moveDiag;
+        CursorShakeDiagnostics expiredNearMiss = default;
+        bool hasExpiredNearMiss = false;
+        int nearMissFlushDelayMs = 0;
         lock (StateLock)
         {
             sample = Detector.EvaluateMove(nowMs, dx, dy, Animator.IsAcceptingKeepAlive);
+            moveDiag = Detector.LastDiagnostics;
             if (sample.Event == CursorShakeEvent.None)
             {
-                if (Animator.IsAcceptingKeepAlive && Detector.IsRecentMotionCalm(nowMs))
+                if (Animator.IsAcceptingKeepAlive)
                 {
-                    Animator.NotifyCalmMotion(nowMs);
+                    if (Detector.IsRecentMotionCalm(nowMs))
+                    {
+                        Animator.NotifyCalmMotion(nowMs);
+                    }
                 }
-                return;
+                else if (!Animator.IsVisible)
+                {
+                    int maxGapMs = Detector.Parameters.MaxGapMs;
+                    if (NearMissTracker.ObserveNonTrigger(nowMs, in moveDiag, maxGapMs, out expiredNearMiss, out hasExpiredNearMiss))
+                    {
+                        nearMissFlushDelayMs = ComputeNearMissFlushDelayMs(maxGapMs);
+                    }
+                }
             }
-
-            if (sample.Event == CursorShakeEvent.KeepAlive)
+            else if (sample.Event == CursorShakeEvent.KeepAlive)
             {
+                NearMissTracker.Clear();
                 Animator.ExtendHold(nowMs, sample.Intensity);
                 return;
             }
+            else
+            {
+                NearMissTracker.Clear();
+            }
         }
+
+        if (sample.Event == CursorShakeEvent.None)
+        {
+            if (hasExpiredNearMiss)
+            {
+                LogNearMissRateLimited(nowMs, expiredNearMiss);
+            }
+            if (nearMissFlushDelayMs > 0)
+            {
+                ArmNearMissFlushTimer(nearMissFlushDelayMs);
+            }
+            return;
+        }
+
+        DisarmNearMissFlushTimer();
 
         // 锁外执行只读 Win32 避让检查
         if (!CanTriggerMagnifier(out IntPtr hCursor, out bool shouldDiscardSamples, out string suppressReason))
         {
-            LogTriggerSuppressedRateLimited(nowMs, suppressReason);
+            LogTriggerSuppressedRateLimited(nowMs, suppressReason, moveDiag);
             lock (StateLock)
             {
                 if (shouldDiscardSamples)
                 {
                     Detector.DiscardSamples();
+                    NearMissTracker.Clear();
                 }
                 else
                 {
@@ -385,7 +449,7 @@ public static class CursorShakeLocateCoordinator
             {
                 Detector.RollbackLastConsume();
             }
-            LogTriggerSuppressedRateLimited(nowMs, "渲染线程未就绪");
+            LogTriggerSuppressedRateLimited(nowMs, "渲染线程未就绪", moveDiag);
             return;
         }
 
@@ -398,11 +462,13 @@ public static class CursorShakeLocateCoordinator
             }
 
             Animator.TriggerShake(nowMs, sample.Intensity);
+            NearMissTracker.Clear();
             _shrinkCooldownArmed = false;
             _lastFullscreenCheckMs = nowMs;
         }
 
         RunOnOverlayThread(() => ActivateOverlayOnRenderThread(hCursor));
+        LogTriggerSuccessRateLimited(nowMs, sample.Intensity, moveDiag);
     }
 
     private static bool IsOverlayReady()
@@ -416,16 +482,175 @@ public static class CursorShakeLocateCoordinator
         }
     }
 
-    private static void LogTriggerSuppressedRateLimited(long nowMs, string reason)
+    private static int ComputeNearMissFlushDelayMs(int maxGapMs) => Math.Max(220, maxGapMs + NearMissFlushExtraMs);
+
+    private static void ArmNearMissFlushTimer(int delayMs)
     {
-        long lastLogMs = Interlocked.Read(ref _lastSuppressLogMs);
-        if (lastLogMs != long.MinValue && nowMs - lastLogMs < SuppressLogIntervalMs)
+        lock (NearMissTimerLock)
+        {
+            if (!_isInitialized || !_isEnabled)
+                return;
+
+            _nearMissFlushTimer ??= new System.Threading.Timer(OnNearMissTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
+            try
+            {
+                _nearMissFlushTimer.Change(delayMs, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private static void DisarmNearMissFlushTimer()
+    {
+        lock (NearMissTimerLock)
+        {
+            if (_nearMissFlushTimer == null)
+                return;
+
+            try
+            {
+                _nearMissFlushTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private static void DisposeNearMissFlushTimer()
+    {
+        System.Threading.Timer? timer;
+        lock (NearMissTimerLock)
+        {
+            timer = _nearMissFlushTimer;
+            _nearMissFlushTimer = null;
+        }
+        try
+        {
+            timer?.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private static void OnNearMissTimerCallback(object? _)
+    {
+        if (!_isInitialized || !_isEnabled || _isSessionLockedOrSuspended || _isPrivacyCurtainActive)
             return;
 
-        if (Interlocked.CompareExchange(ref _lastSuppressLogMs, nowMs, lastLogMs) == lastLogMs)
+        long nowMs = CursorShakeClock.GetNowMs();
+        CursorShakeDiagnostics peak;
+        bool shouldLog;
+        lock (StateLock)
         {
-            AppLogger.Debug($"[CursorShake] 晃动触发被避让拦截: {reason}");
+            if (Animator.IsVisible)
+            {
+                NearMissTracker.Clear();
+                return;
+            }
+
+            int flushDelayMs = ComputeNearMissFlushDelayMs(Detector.Parameters.MaxGapMs);
+            shouldLog = NearMissTracker.TryFlushIfIdle(nowMs, flushDelayMs, out peak);
         }
+
+        if (shouldLog)
+        {
+            LogNearMissRateLimited(nowMs, peak);
+        }
+    }
+
+    private static bool TryAcquireRateLimitSlot(ref long lastLogMsField, long nowMs, long intervalMs)
+    {
+        long lastLogMs = Interlocked.Read(ref lastLogMsField);
+        if (lastLogMs != long.MinValue && nowMs - lastLogMs < intervalMs)
+            return false;
+
+        return Interlocked.CompareExchange(ref lastLogMsField, nowMs, lastLogMs) == lastLogMs;
+    }
+
+    private static string FormatGainSnapshot(double gain, bool hasCalibrated) =>
+        hasCalibrated ? $"{gain:F2}(已校准)" : $"{gain:F2}(默认)";
+
+    private static string FormatDiagnosticMetrics(in CursorShakeDiagnostics diag) =>
+        $"轴={diag.AxisName}, 折返={diag.Reversals}/{diag.RequiredReversals}, 振荡={diag.OscillationDistance:F0}/{diag.MinOscillationDistance}, 总程={diag.TotalDistance:F0}/{diag.MinTotalDistance}, 速度={diag.SpeedPerSecond:F0}/{diag.MinOscillationSpeed}";
+
+    private static void LogTriggerSuppressedRateLimited(long nowMs, string reason, in CursorShakeDiagnostics diag)
+    {
+        if (!TryAcquireRateLimitSlot(ref _lastSuppressLogMs, nowMs, SuppressLogIntervalMs))
+            return;
+
+        double gain = _watcher?.CurrentCalibrationGain ?? 1.0;
+        bool hasCalibrated = _watcher?.HasCalibratedGain ?? false;
+        CursorShakeSensitivity sens = _sensitivity;
+        HWND fg = PInvoke.GetForegroundWindow();
+        CursorShakeDiagnostics diagCopy = diag;
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string fgInfo = DescribeWindowDiagnosticSafe(fg);
+            AppLogger.Info(
+                $"[CursorShake] 晃动触发被避让拦截: {reason} ({FormatDiagnosticMetrics(in diagCopy)}, 灵敏度={sens}, 增益={FormatGainSnapshot(gain, hasCalibrated)}, 前台窗口={fgInfo})");
+        });
+    }
+
+    private static void LogNearMissRateLimited(long nowMs, in CursorShakeDiagnostics diag)
+    {
+        if (!TryAcquireRateLimitSlot(ref _lastNearMissLogMs, nowMs, NearMissLogIntervalMs))
+            return;
+
+        double gain = _watcher?.CurrentCalibrationGain ?? 1.0;
+        bool hasCalibrated = _watcher?.HasCalibratedGain ?? false;
+        CursorShakeSensitivity sens = _sensitivity;
+        HWND fg = PInvoke.GetForegroundWindow();
+        CursorShakeDiagnostics diagCopy = diag;
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string fgInfo = DescribeWindowDiagnosticSafe(fg);
+            AppLogger.Info(
+                $"[CursorShake] 晃动未触发诊断: 原因={diagCopy.FormatFailureReasons()} ({FormatDiagnosticMetrics(in diagCopy)}, 灵敏度={sens}, 增益={FormatGainSnapshot(gain, hasCalibrated)}, 前台窗口={fgInfo})");
+        });
+    }
+
+    private static void LogButtonDiscardRateLimited(long nowMs, string source, in CursorShakeDiagnostics diag)
+    {
+        if (!TryAcquireRateLimitSlot(ref _lastButtonDiscardLogMs, nowMs, ButtonDiscardLogIntervalMs))
+            return;
+
+        double gain = _watcher?.CurrentCalibrationGain ?? 1.0;
+        bool hasCalibrated = _watcher?.HasCalibratedGain ?? false;
+        CursorShakeSensitivity sens = _sensitivity;
+        HWND fg = PInvoke.GetForegroundWindow();
+        CursorShakeDiagnostics diagCopy = diag;
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string fgInfo = DescribeWindowDiagnosticSafe(fg);
+            AppLogger.Info(
+                $"[CursorShake] 按键清样丢弃晃动样本: 来源={source} ({FormatDiagnosticMetrics(in diagCopy)}, 灵敏度={sens}, 增益={FormatGainSnapshot(gain, hasCalibrated)}, 前台窗口={fgInfo})");
+        });
+    }
+
+    private static void LogTriggerSuccessRateLimited(long nowMs, double intensity, in CursorShakeDiagnostics diag)
+    {
+        if (!TryAcquireRateLimitSlot(ref _lastTriggerSuccessLogMs, nowMs, TriggerSuccessLogIntervalMs))
+            return;
+
+        double gain = _watcher?.CurrentCalibrationGain ?? 1.0;
+        bool hasCalibrated = _watcher?.HasCalibratedGain ?? false;
+        CursorShakeSensitivity sens = _sensitivity;
+        HWND fg = PInvoke.GetForegroundWindow();
+        CursorShakeDiagnostics diagCopy = diag;
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string fgInfo = DescribeWindowDiagnosticSafe(fg);
+            AppLogger.Info(
+                $"[CursorShake] 晃动触发成功: {FormatDiagnosticMetrics(in diagCopy)}, 强度={intensity:F2}, 灵敏度={sens}, 增益={FormatGainSnapshot(gain, hasCalibrated)}, 前台窗口={fgInfo}");
+        });
     }
 
     private static void ActivateOverlayOnRenderThread(IntPtr hCursor)
@@ -459,18 +684,28 @@ public static class CursorShakeLocateCoordinator
 
     private static void OnRawMouseButtonDown(long nowMs)
     {
+        bool hasButtonDiscardDiag = false;
+        CursorShakeDiagnostics discardDiag = default;
         lock (StateLock)
         {
             if (Animator.IsVisible)
             {
                 Animator.TriggerClickShrink(nowMs);
                 Detector.NotifyShrinkCompleted(nowMs);
+                NearMissTracker.Clear();
                 _shrinkCooldownArmed = true;
             }
             else
             {
+                hasButtonDiscardDiag = NearMissTracker.TryConsumeOnButtonDiscard(Detector.LastDiagnostics, out discardDiag);
                 Detector.DiscardSamples();
             }
+        }
+
+        if (hasButtonDiscardDiag)
+        {
+            DisarmNearMissFlushTimer();
+            LogButtonDiscardRateLimited(nowMs, "鼠标按键按下", discardDiag);
         }
     }
 
@@ -508,9 +743,12 @@ public static class CursorShakeLocateCoordinator
             frame = Animator.Update(nowMs);
             if (frame.JustHidden || frame.Phase == CursorMagnifierPhase.Hidden)
             {
-                if (!_shrinkCooldownArmed)
+                // 正常缩回已在进入 Shrinking 时清空旧样本，且距停晃已过 Hold(300ms)+Shrink(220ms)=520ms：
+                // 不再在正常缩回结束时清空样本或叠加 180ms 冷却黑洞，避免吞掉用户紧接着起手的新一轮晃动前 1~2 段；
+                // 仅当跳帧直接从 Holding 落至 Hidden 时兜底清一次旧样本（点击快收的 180ms 冷却仍由 OnRawMouseButtonDown 保持）。
+                if (wasAcceptingKeepAlive && !_shrinkCooldownArmed)
                 {
-                    Detector.NotifyShrinkCompleted(nowMs);
+                    Detector.DiscardSamples();
                 }
                 _shrinkCooldownArmed = false;
                 shouldEndSession = true;
@@ -554,7 +792,7 @@ public static class CursorShakeLocateCoordinator
         // 3. 多屏感知全屏应用避让（仅当光标处于前台全屏应用所在同一物理显示器时避让）
         if (IsCursorOnFullscreenMonitor())
         {
-            suppressReason = $"全屏避让 (前台窗口类名={GetForegroundWindowClassNameSafe()})";
+            suppressReason = $"全屏避让 (前台窗口={GetForegroundWindowDiagnosticSafe()})";
             return false;
         }
 
@@ -574,19 +812,44 @@ public static class CursorShakeLocateCoordinator
         return true;
     }
 
-    private static unsafe string GetForegroundWindowClassNameSafe()
+    private static unsafe string GetForegroundWindowDiagnosticSafe() =>
+        DescribeWindowDiagnosticSafe(PInvoke.GetForegroundWindow());
+
+    private static unsafe string DescribeWindowDiagnosticSafe(HWND fg)
     {
         try
         {
-            HWND fg = PInvoke.GetForegroundWindow();
-            if (fg.IsNull) return "<null>";
-            Span<char> buf = stackalloc char[64];
+            if (fg.IsNull) return "<null>/<none>";
+
+            Span<char> buf = stackalloc char[128];
             int len = PInvoke.GetClassName(fg, buf);
-            return len > 0 ? new string(buf[..len]) : "<empty>";
+            string className = len > 0 ? new string(buf[..len]) : "<empty>";
+
+            string processName = "<unknown>";
+            try
+            {
+                uint pid = 0;
+                PInvoke.GetWindowThreadProcessId(fg, &pid);
+                if (pid != 0)
+                {
+                    using var proc = Process.GetProcessById((int)pid);
+                    processName = proc.ProcessName;
+                }
+                else
+                {
+                    processName = "<none>";
+                }
+            }
+            catch
+            {
+                processName = "<unknown>";
+            }
+
+            return $"{className}/{processName}";
         }
         catch
         {
-            return "<unknown>";
+            return "<unknown>/<unknown>";
         }
     }
 
@@ -631,8 +894,10 @@ public static class CursorShakeLocateCoordinator
             {
                 Detector.Reset();
             }
+            NearMissTracker.Clear();
             _shrinkCooldownArmed = false;
         }
+        DisarmNearMissFlushTimer();
         RunOnOverlayThread(() => _overlayWindow?.EndSession());
     }
 
@@ -658,8 +923,10 @@ public static class CursorShakeLocateCoordinator
             lock (StateLock)
             {
                 Detector.Reset();
+                NearMissTracker.Clear();
                 _shrinkCooldownArmed = false;
             }
+            DisarmNearMissFlushTimer();
         }
     }
 
@@ -676,8 +943,10 @@ public static class CursorShakeLocateCoordinator
             lock (StateLock)
             {
                 Detector.Reset();
+                NearMissTracker.Clear();
                 _shrinkCooldownArmed = false;
             }
+            DisarmNearMissFlushTimer();
         }
     }
 

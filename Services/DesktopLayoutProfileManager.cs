@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System.Diagnostics;
+using System.IO;
 using System.Runtime.Versioning;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -8,6 +9,7 @@ using Microsoft.Win32;
 using RestoreDesktopIcons.Models;
 using Windows.Win32;
 using Windows.Win32.Foundation;
+using Windows.Win32.Graphics.Dwm;
 using Windows.Win32.Graphics.Gdi;
 using Windows.Win32.UI.WindowsAndMessaging;
 
@@ -499,35 +501,110 @@ public static class DesktopLayoutProfileManager
         }
     }
 
-    private static bool IsDesktopOrShellWindow(HWND hwnd)
+    /// <summary>
+    /// 识别桌面或 Windows 11 系统壳层宿主窗口（纯函数，零 Win32 依赖，供全屏避让与单元测试共用）：
+    /// 对 CoreWindow / ApplicationFrameWindow 仅按白名单壳层进程名放行，保护真正的 UWP 全屏游戏与全屏播放器。
+    /// </summary>
+    internal static bool IsShellHostWindow(string? className, string? processName)
+    {
+        if (string.IsNullOrEmpty(className))
+            return false;
+
+        if (className is
+            "Progman" or
+            "WorkerW" or
+            "Shell_TrayWnd" or
+            "Shell_SecondaryTrayWnd" or
+            "#32769" or
+            "XamlExplorerHostIslandWindow" or
+            "PopupWindowSiteBridge" or
+            "Shell_InputSwitchTopLevelWindow" or
+            "ForegroundStaging" or
+            "MultitaskingViewFrame" or
+            "TaskListThumbnailWnd" or
+            "NotifyIconOverflowWindow")
+        {
+            return true;
+        }
+
+        if (className is "Windows.UI.Core.CoreWindow" or "ApplicationFrameWindow")
+        {
+            return !string.IsNullOrEmpty(processName) &&
+                   (processName.Equals("explorer", StringComparison.OrdinalIgnoreCase) ||
+                    processName.Equals("SearchHost", StringComparison.OrdinalIgnoreCase) ||
+                    processName.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                    processName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                    processName.Equals("Widgets", StringComparison.OrdinalIgnoreCase) ||
+                    processName.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase) ||
+                    processName.Equals("SearchApp", StringComparison.OrdinalIgnoreCase) ||
+                    processName.Equals("LockApp", StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
+    private static unsafe bool IsDesktopOrShellWindow(HWND hwnd)
     {
         if (hwnd.IsNull) return true;
         HWND shellWnd = PInvoke.GetShellWindow();
         if (!shellWnd.IsNull && hwnd == shellWnd)
             return true;
 
-        Span<char> clsBuf = stackalloc char[64];
+        Span<char> clsBuf = stackalloc char[128];
         int len = PInvoke.GetClassName(hwnd, clsBuf);
         if (len > 0)
         {
             string cls = new(clsBuf[..len]);
-            if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "#32769")
+            if (IsShellHostWindow(cls, null))
                 return true;
+
+            if (cls is "Windows.UI.Core.CoreWindow" or "ApplicationFrameWindow")
+            {
+                try
+                {
+                    uint pid = 0;
+                    PInvoke.GetWindowThreadProcessId(hwnd, &pid);
+                    if (pid != 0)
+                    {
+                        using var proc = Process.GetProcessById((int)pid);
+                        return IsShellHostWindow(cls, proc.ProcessName);
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }
         }
 
         return false;
     }
 
+    private static unsafe bool IsWindowVisibleAndUncloaked(HWND hwnd)
+    {
+        if (!PInvoke.IsWindowVisible(hwnd))
+            return false;
+
+        uint cloaked = 0;
+        if (PInvoke.DwmGetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE.DWMWA_CLOAKED, &cloaked, (uint)sizeof(uint)).Succeeded &&
+            cloaked != 0)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     /// <summary>
-    /// 检测当前前台窗口是否为全屏应用（排除 GetShellWindow / 桌面窗口 #32769 / Progman / WorkerW / Shell_TrayWnd / Shell_SecondaryTrayWnd，
-    /// 并排除在无任务栏副屏或自动隐藏任务栏屏幕上处于最大化状态的普通窗口）。
+    /// 检测当前前台窗口是否为全屏应用（排除桌面、Win11 壳层浮窗、不可见/DWM Cloaked 窗口，
+    /// 并排除带标准标题栏或处于最大化可调边框状态的普通办公窗口）。
     /// </summary>
     public static unsafe bool IsForegroundFullscreenApp()
     {
         try
         {
             HWND fg = PInvoke.GetForegroundWindow();
-            if (IsDesktopOrShellWindow(fg)) return false;
+            if (IsDesktopOrShellWindow(fg) || !IsWindowVisibleAndUncloaked(fg)) return false;
 
             if (!PInvoke.GetWindowRect(fg, out RECT winRect)) return false;
             HMONITOR hMon = PInvoke.MonitorFromWindow(fg, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
@@ -563,7 +640,7 @@ public static class DesktopLayoutProfileManager
         try
         {
             HWND fg = PInvoke.GetForegroundWindow();
-            if (IsDesktopOrShellWindow(fg)) return false;
+            if (IsDesktopOrShellWindow(fg) || !IsWindowVisibleAndUncloaked(fg)) return false;
 
             HMONITOR hFgMon = PInvoke.MonitorFromWindow(fg, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
             if (hFgMon.IsNull) return false;
@@ -640,11 +717,12 @@ public static class DesktopLayoutProfileManager
         if (monRight <= monLeft || monBottom <= monTop)
             return false;
 
-        bool isMaximizedStandardWindow =
-            (windowStyle & WsMaximize) != 0 &&
-            ((windowStyle & WsCaption) == WsCaption || (windowStyle & WsThickFrame) != 0);
+        bool hasCaption = (windowStyle & WsCaption) == WsCaption;
+        bool isStandardChromeWindow =
+            hasCaption ||
+            ((windowStyle & WsMaximize) != 0 && (windowStyle & WsThickFrame) != 0);
 
-        if (isMaximizedStandardWindow)
+        if (isStandardChromeWindow)
             return false;
 
         return winLeft <= monLeft &&

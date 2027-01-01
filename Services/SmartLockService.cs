@@ -197,6 +197,7 @@ public static class SmartLockService
     private static SmartLockTimingConfig? _savedCustomTimingConfig;
 
     private const int WakeNoFaceBufferSeconds = 5;
+    internal const int StrictWakeNoFaceReviewSeconds = 3;
     private const int CurrentSmartLockSafetySchemaVersion = 2;
 
     internal const int WakeInputCurtainMinDelayMs = 500;
@@ -272,6 +273,7 @@ public static class SmartLockService
 
     private static bool _isSessionLocked;
     private static bool _isSuspended;
+    private static DateTime _lastSessionLockedUtc = DateTime.MinValue;
     private static DateTime _lastLockInitiatedUtc = DateTime.MinValue;
     private static DateTime _lastSessionLockPollUtc = DateTime.MinValue;
     private static bool _isCheckingCamera;
@@ -1216,6 +1218,7 @@ public static class SmartLockService
         _isShuttingDown = false;
         _isSessionLocked = _hooks.QueryIsSessionLocked() == true;
         _isSuspended = false;
+        _lastSessionLockedUtc = DateTime.MinValue;
         _lastLockInitiatedUtc = DateTime.MinValue;
         _lastSessionLockPollUtc = _hooks.UtcNow();
         _isCheckingCamera = false;
@@ -1558,7 +1561,8 @@ public static class SmartLockService
         if (reason == SessionSwitchReason.SessionLock)
         {
             _isSessionLocked = true;
-            _lastSessionLockPollUtc = _hooks.UtcNow();
+            _lastSessionLockedUtc = _hooks.UtcNow();
+            _lastSessionLockPollUtc = _lastSessionLockedUtc;
             StopUnlockNotifyTimer();
             CancelPendingCameraCheck();
             _hooks.ForceCloseCurtainImmediate();
@@ -1569,10 +1573,19 @@ public static class SmartLockService
         }
         else if (reason == SessionSwitchReason.SessionUnlock)
         {
+            bool wasSuspended = _isSuspended;
+            DateTime unlockNowUtc = _hooks.UtcNow();
+            bool longLocked = _lastSessionLockedUtc == DateTime.MinValue ||
+                              (unlockNowUtc - _lastSessionLockedUtc).TotalSeconds >= 60.0;
             _isSessionLocked = false;
             _isSuspended = false;
+            _lastSessionLockedUtc = DateTime.MinValue;
             _lastLockInitiatedUtc = DateTime.MinValue;
-            _lastSessionLockPollUtc = _hooks.UtcNow();
+            _lastSessionLockPollUtc = unlockNowUtc;
+            if (_hooks.PersistSettingsAndHistoryToDisk && (wasSuspended || longLocked))
+            {
+                CameraFaceDetectionService.NotifySystemWakeOrUnlock(invalidateDeviceCache: wasSuspended);
+            }
             CancelPendingCameraCheck();
             _hooks.ForceCloseCurtainImmediate();
             ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
@@ -1695,6 +1708,10 @@ public static class SmartLockService
         else if (mode == PowerModes.Resume)
         {
             _isSuspended = false;
+            if (_hooks.PersistSettingsAndHistoryToDisk)
+            {
+                CameraFaceDetectionService.NotifySystemWakeOrUnlock(invalidateDeviceCache: true);
+            }
             CancelPendingCameraCheck();
             ResetEffectiveIdleBaseline(clearOwnerVerifyTrust: true);
             if (!_isSessionLocked && IsProtectionActive)
@@ -1873,8 +1890,17 @@ public static class SmartLockService
     {
         try
         {
+            DateTime prevMonitorTickUtc = _lastMonitorLoopTickUtc;
             DateTime nowUtc = _hooks.UtcNow();
             _lastMonitorLoopTickUtc = nowUtc;
+            if (_hooks.PersistSettingsAndHistoryToDisk &&
+                prevMonitorTickUtc != DateTime.MinValue &&
+                (nowUtc - prevMonitorTickUtc).TotalSeconds >= 15.0)
+            {
+                double gapSeconds = (nowUtc - prevMonitorTickUtc).TotalSeconds;
+                CameraFaceDetectionService.NotifySystemWakeOrUnlock(invalidateDeviceCache: true);
+                AppLogger.Info($"[SmartLock] 检测到守护定时器中断 {gapSeconds:F0}s（疑似 Modern Standby 睡眠唤醒），已重置摄像头设备缓存并启用首次冷启动加固");
+            }
             if (_isShuttingDown || _isSuspended) return;
             bool resumedByPauseExpiry = false;
             if (_protectionState == SmartLockProtectionState.Paused)
@@ -1982,7 +2008,7 @@ public static class SmartLockService
 
                 // 非倒计时核验进行中：
                 // - 基础模式允许键鼠打断并重置空闲；
-                // - 轨道二定时认主巡检耗时 >= 500ms 且中途有人动键鼠：跨轨即时升级弹出遮罩（只读探测 Tick，绝不改写 LastKnownInputTick）。
+                // - 轨道二定时/暂停到期认主巡检耗时达自适应阈值（[500ms, 1500ms] 硬封顶）且中途有人动键鼠：跨轨即时升级弹出遮罩（只读探测 Tick，绝不改写 LastKnownInputTick）。
                 if (_currentCheckKind == CameraCheckKind.ScheduledBasicCheck)
                 {
                     if (TryConsumeAndCommitBasicInput(out uint checkingIdle))
@@ -1994,15 +2020,21 @@ public static class SmartLockService
                 else if (_currentCheckKind == CameraCheckKind.ScheduledOwnerCheck &&
                          _privacyCurtainEnabled &&
                          !_hooks.IsCurtainActive() &&
-                         _scheduledCheckStartedUtc != DateTime.MinValue &&
-                         (_hooks.UtcNow() - _scheduledCheckStartedUtc).TotalMilliseconds >= WakeInputCurtainMinDelayMs &&
-                         _hooks.TryGetLastInputTick(out uint curTick) &&
-                         curTick != _timing.LastKnownInputTick)
+                         _scheduledCheckStartedUtc != DateTime.MinValue)
                 {
-                    _hooks.ShowCurtainVerifying(
-                        "正在核验原主人身份...",
-                        "巡检期间检测到键鼠操作，核验通过后立即恢复桌面",
-                        "🛡️");
+                    double elapsedMs = (_hooks.UtcNow() - _scheduledCheckStartedUtc).TotalMilliseconds;
+                    int crossTrackDelayMs = Math.Min(GetEffectiveWakeCurtainDelayMs(), WakeInputCurtainMaxDelayMs);
+                    if (elapsedMs >= crossTrackDelayMs &&
+                        _hooks.TryGetLastInputTick(out uint curTick) &&
+                        curTick != _timing.LastKnownInputTick)
+                    {
+                        string triggerLabel = _isCurrentCheckPauseExpiry ? "暂停到期立即巡检" : "定时巡检";
+                        AppLogger.Info($"[SmartLock] 轨道二跨轨升级弹罩 ({triggerLabel}途中检测到键鼠操作, 已耗时={elapsedMs:F0}ms, 自适应阈值={crossTrackDelayMs}ms, 上限={WakeInputCurtainMaxDelayMs}ms)");
+                        _hooks.ShowCurtainVerifying(
+                            "正在核验原主人身份...",
+                            $"{triggerLabel}期间检测到键鼠操作，核验通过后立即恢复桌面",
+                            "🛡️");
+                    }
                 }
                 return;
             }
@@ -2388,18 +2420,38 @@ public static class SmartLockService
                 return;
             }
 
-            // 动键鼠时镜头前未拍到人脸（例如侧身伸手点鼠标、背光太暗或刻意避开镜头）
+            // 动键鼠时镜头前未拍到人脸（例如冷启动未收敛、侧身伸手点鼠标、背光太暗或刻意避开镜头）
             string lightNote = result.IsLowLight ? $"，环境偏暗(亮度 {result.AverageLuminance}/255)" : string.Empty;
             if (_strictNoFaceOnInput)
             {
-                EnsureCurtainShownBeforeAutoLock();
-                _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 动键鼠未见主人人脸 (严格模式瞬锁, {result.ElapsedMilliseconds}ms)";
-                AddHistoryLog(
-                    "严格拦截",
-                    "#FEE2E2",
-                    "#B91C1C",
-                    $"空闲 {idleSecondsBeforeInput}s 后键鼠被操作但镜头前未识别到主人人脸{lightNote} (严格模式，耗时 {result.ElapsedMilliseconds}ms)，立即锁屏");
-                LockWorkStationNow($"空闲 {idleSecondsBeforeInput} 秒后动键鼠且未识别到主人人脸 (严格模式)");
+                if (_privacyCurtainEnabled)
+                {
+                    // 严格安全模式 + 已开启毛玻璃隐私罩：绝不豁免且不暴露桌面内容，
+                    // 立即全屏遮屏并启动 3 秒连续认主复核（仅确认原主人才撤罩，超时/异常/非主人一律锁屏）
+                    _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 动键鼠未见正脸 (严格遮屏复核 {StrictWakeNoFaceReviewSeconds}s, {result.ElapsedMilliseconds}ms)";
+                    AddHistoryLog(
+                        "严格遮屏复核",
+                        "#FEF3C7",
+                        "#B45309",
+                        $"空闲 {idleSecondsBeforeInput}s 后键鼠被操作但初检未识别到主人人脸{lightNote} (严格模式，耗时 {result.ElapsedMilliseconds}ms)，已立即全屏遮屏并启动 {StrictWakeNoFaceReviewSeconds} 秒连续认主复核，超时未认出主人即锁屏");
+                    StartCountdown(
+                        StrictWakeNoFaceReviewSeconds,
+                        requireOwnerVerification: true,
+                        isWakeInputPrompt: true,
+                        initialHint: $"严格模式遮屏复核中（{StrictWakeNoFaceReviewSeconds} 秒）：请正对镜头确认原主人身份，超时未认出将立即锁屏",
+                        showCurtainImmediately: true);
+                }
+                else
+                {
+                    EnsureCurtainShownBeforeAutoLock();
+                    _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 动键鼠未见主人人脸 (严格模式瞬锁, {result.ElapsedMilliseconds}ms)";
+                    AddHistoryLog(
+                        "严格拦截",
+                        "#FEE2E2",
+                        "#B91C1C",
+                        $"空闲 {idleSecondsBeforeInput}s 后键鼠被操作但镜头前未识别到主人人脸{lightNote} (严格模式·未开遮罩，耗时 {result.ElapsedMilliseconds}ms)，立即锁屏");
+                    LockWorkStationNow($"空闲 {idleSecondsBeforeInput} 秒后动键鼠且未识别到主人人脸 (严格模式)");
+                }
             }
             else
             {
@@ -2611,8 +2663,9 @@ public static class SmartLockService
                     {
                         AcceptOwnerVerifiedInput(result);
                         string multiNote = result.FaceCount > 1 ? $"，同框 {result.FaceCount} 张近距人脸(未授予免验信任期)" : string.Empty;
+                        string inputVerifyPrefix = triggeredByPauseExpiry ? "暂停到期立即巡检期间键鼠恢复" : "抽检期间键鼠恢复";
                         _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 主人恢复操作 (相似度 {result.BestOwnerSimilarity:F2}, {result.ElapsedMilliseconds}ms)";
-                        AddHistoryLog("验主通过", "#DCFCE7", "#15803D", $"抽检期间键鼠恢复，确认为原主人 (相似度 {result.BestOwnerSimilarity:F2}{multiNote}，耗时 {result.ElapsedMilliseconds}ms)，已重置空闲计时与复检退避");
+                        AddHistoryLog("验主通过", "#DCFCE7", "#15803D", $"{inputVerifyPrefix}，确认为原主人 (相似度 {result.BestOwnerSimilarity:F2}{multiNote}，耗时 {result.ElapsedMilliseconds}ms)，已重置空闲计时与复检退避");
                     }
                     else
                     {
@@ -2749,9 +2802,27 @@ public static class SmartLockService
                 {
                     if (_strictNoFaceOnInput)
                     {
-                        EnsureCurtainShownBeforeAutoLock();
-                        AddHistoryLog("严格拦截", "#FEE2E2", "#B91C1C", $"巡检期间检测到键鼠操作但未识别到主人人脸 (严格模式)，立即锁屏");
-                        LockWorkStationNow("巡检期间动键鼠但未识别到主人人脸 (严格模式)");
+                        if (_privacyCurtainEnabled)
+                        {
+                            _lastCheckSummary = $"{DateTime.Now:HH:mm:ss} 巡检动键鼠未见正脸 (严格遮屏复核 {StrictWakeNoFaceReviewSeconds}s)";
+                            AddHistoryLog(
+                                "严格遮屏复核",
+                                "#FEF3C7",
+                                "#B45309",
+                                $"巡检期间检测到键鼠操作但初检未识别到主人人脸 (严格模式)，已立即全屏遮屏并启动 {StrictWakeNoFaceReviewSeconds} 秒连续认主复核，超时未认出主人即锁屏");
+                            StartCountdown(
+                                StrictWakeNoFaceReviewSeconds,
+                                requireOwnerVerification: true,
+                                isWakeInputPrompt: true,
+                                initialHint: $"严格模式遮屏复核中（{StrictWakeNoFaceReviewSeconds} 秒）：请正对镜头确认原主人身份，超时未认出将立即锁屏",
+                                showCurtainImmediately: true);
+                        }
+                        else
+                        {
+                            EnsureCurtainShownBeforeAutoLock();
+                            AddHistoryLog("严格拦截", "#FEE2E2", "#B91C1C", "巡检期间检测到键鼠操作但未识别到主人人脸 (严格模式·未开遮罩)，立即锁屏");
+                            LockWorkStationNow("巡检期间动键鼠但未识别到主人人脸 (严格模式)");
+                        }
                     }
                     else
                     {

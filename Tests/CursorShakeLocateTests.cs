@@ -60,7 +60,14 @@ internal static class CursorShakeLocateTests
             ("C29_冷起会话首帧重锚不跳过生长动画_反弹不重置", C29_AnchorSessionStartPreventsPopInWithoutBreakingReBounce),
             ("C30_在线增益校准器忽略慢速EPP办公移动_增益不塌陷", C30_DeltaCalibratorIgnoresSlowEppAiming),
             ("C31_在线增益校准器忽略贴边半截断高速移动_增益不受污染", C31_DeltaCalibratorIgnoresPartialMonitorEdgeClip),
-            ("C32_在线增益校准器按混合DPI分桶隔离_切屏互不串扰且瞬间还原", C32_DeltaCalibratorSeparatesMixedDpiMonitorGains)
+            ("C32_在线增益校准器按混合DPI分桶隔离_切屏互不串扰且瞬间还原", C32_DeltaCalibratorSeparatesMixedDpiMonitorGains),
+            ("C33_桌面自然轻晃125Hz连续正弦稳定触发标准档且拦截更慢晃动", C33_NaturalGentleDesktopContinuousShakeTriggersNormal),
+            ("C34_在线增益校准器忽略高CPI鼠标桌面中慢速浏览_增益不被拉塌", C34_DeltaCalibratorIgnoresMediumHighCpiDesktopBrowse),
+            ("C35_全屏避让排除Win11壳层浮窗与非最大化带标题栏窗口_保留真UWP全屏拦截", C35_FullscreenAvoidanceExcludesShellHostsAndNonMaximizedCaptionWindow),
+            ("C36_晃前短暂停顿与微颤不稀释firstPeakMs爆发速度且仍拦截慢速晃动", C36_PreShakeShortPauseDoesNotDiluteFirstPeakSpeed),
+            ("C37_低噪音准触发诊断峰值追踪_过滤日常轻移与成功中途噪音并捕获按键清样", C37_NearMissDiagnosticsTracksPeakAndSuppressesMidShakeNoise),
+            ("C38_标准档高能量2来回快晃首晃即出_日常3折返与2折返强防误触及低噪过滤", C38_HighEnergyTwoRoundTripShakeTriggersNormalWithoutFalseOfficeTriggers),
+            ("C39_正常缩回衔接连续4次同节奏晃动全触发绝不奇偶交替漏触发", C39_ConsecutiveShakesAcrossNormalShrinkNeverAlternateFail)
         };
 
         int passed = 0;
@@ -1146,6 +1153,423 @@ internal static class CursorShakeLocateTests
         cal.ObserveScreenSample(t, 500, 200, 1.0, 1.0);
         AssertNear(cal.CurrentGain, gain100, "切回 100% DPI 显示器必须瞬间恢复原已学增益且互不串扰");
         Assert(cal.HasCalibrated, "切回已校准的 100% 桶后 HasCalibrated 应保持 true");
+    }
+
+    private static void C33_NaturalGentleDesktopContinuousShakeTriggersNormal()
+    {
+        // 1. 真实桌面 125Hz 连续正弦自然轻晃：5 段 × 90 DIP/段、115ms/段 -> 标准档必须稳定触发
+        var gentleDetector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool gentleTriggered = false;
+        double prevX = -45.0;
+        long baseMs = 2000;
+        for (int ms = 8; ms <= 576; ms += 8)
+        {
+            double x = -45.0 * Math.Cos(Math.PI * ms / 115.0);
+            int dx = (int)Math.Round(x - prevX);
+            prevX += dx;
+            if (dx != 0 && gentleDetector.RecordMove(baseMs + ms, dx, 0, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                gentleTriggered = true;
+            }
+        }
+        Assert(gentleTriggered, "桌面自然轻晃（5 段 × 90 DIP/段 @ 115ms/段, 125Hz 正弦）在标准档必须稳定触发");
+
+        // 2. 更慢的 5 段 × 75 DIP/段 @ 135ms/段（~555 DIP/s）-> 必须仍被拦截防误触
+        var slowDetector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool slowTriggered = false;
+        double slowPrevX = -37.5;
+        long slowBaseMs = 5000;
+        for (int ms = 8; ms <= 680; ms += 8)
+        {
+            double x = -37.5 * Math.Cos(Math.PI * ms / 135.0);
+            int dx = (int)Math.Round(x - slowPrevX);
+            slowPrevX += dx;
+            if (dx != 0 && slowDetector.RecordMove(slowBaseMs + ms, dx, 0, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+            {
+                slowTriggered = true;
+            }
+        }
+        Assert(!slowTriggered, "更慢晃动（5 段 × 75 DIP/段 @ 135ms/段, ~555 DIP/s）在标准档必须仍被拦截防误触");
+    }
+
+    private static void C34_DeltaCalibratorIgnoresMediumHighCpiDesktopBrowse()
+    {
+        // 模拟 1600 DPI 鼠标在 150% 缩放屏以中慢速浏览：raw=36 / 40ms = 900 raw/s，
+        // 屏幕位移 24 phys = 16 DIP（400 DIP/s < 500 DIP/s），连续 10 次增益仍保持 1.0 不被拉塌
+        var cal = new CursorDeltaCalibrator();
+        long t = 1000;
+        int curX = 300;
+        cal.ObserveScreenSample(t, curX, 300, 1.5, 1.5);
+
+        for (int i = 0; i < 10; i++)
+        {
+            t += 40;
+            _ = cal.NormalizeRawDelta(36, 0);
+            curX += 24;
+            cal.ObserveScreenSample(t, curX, 300, 1.5, 1.5);
+        }
+
+        AssertNear(cal.CurrentGain, 1.0, "1600 DPI 鼠标在 150% 缩放屏中慢速桌面浏览（400 DIP/s）绝不能拉塌增益");
+        Assert(!cal.HasCalibrated, "中慢速桌面浏览不应标记为已校准");
+    }
+
+    private static void C35_FullscreenAvoidanceExcludesShellHostsAndNonMaximizedCaptionWindow()
+    {
+        // 1. IsShellHostWindow 必须排除 Windows 11 壳层宿主窗口与壳层进程的 CoreWindow / ApplicationFrameWindow
+        Assert(DesktopLayoutProfileManager.IsShellHostWindow("PopupWindowSiteBridge", null),
+            "PopupWindowSiteBridge 应被识别为系统壳层宿主窗口");
+        Assert(DesktopLayoutProfileManager.IsShellHostWindow("XamlExplorerHostIslandWindow", null),
+            "XamlExplorerHostIslandWindow 应被识别为系统壳层宿主窗口");
+        Assert(DesktopLayoutProfileManager.IsShellHostWindow("Windows.UI.Core.CoreWindow", "SearchHost"),
+            "SearchHost 的 CoreWindow 应被识别为系统壳层宿主窗口");
+        Assert(DesktopLayoutProfileManager.IsShellHostWindow("Windows.UI.Core.CoreWindow", "StartMenuExperienceHost"),
+            "StartMenuExperienceHost 的 CoreWindow 应被识别为系统壳层宿主窗口");
+        Assert(DesktopLayoutProfileManager.IsShellHostWindow("ApplicationFrameWindow", "explorer"),
+            "explorer 的 ApplicationFrameWindow 应被识别为系统壳层宿主窗口");
+
+        // 绝不误放行真正的 UWP 全屏游戏 / 全屏播放器
+        Assert(!DesktopLayoutProfileManager.IsShellHostWindow("Windows.UI.Core.CoreWindow", "Minecraft.Windows"),
+            "真 UWP 全屏游戏（Minecraft.Windows）绝不能被误排除为系统壳层");
+        Assert(!DesktopLayoutProfileManager.IsShellHostWindow("ApplicationFrameWindow", "Video.UI"),
+            "真 UWP 全屏视频播放器（Video.UI）绝不能被误排除为系统壳层");
+
+        // 2. 非最大化但带 WS_CAPTION 铺满显示器的普通窗口（如资源管理器贴满屏幕）不被误判全屏；无标题栏 WS_POPUP 铺满仍拦截
+        const long WsCaption = 0x00C00000L;
+        const long WsPopup = 0x80000000L;
+
+        Assert(!DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsCaption,
+                winLeft: 0, winTop: 0, winRight: 1920, winBottom: 1080,
+                monLeft: 0, monTop: 0, monRight: 1920, monBottom: 1080),
+            "非最大化但带 WS_CAPTION 铺满显示器的普通窗口（如贴满屏幕的资源管理器）不应误判为全屏应用");
+
+        Assert(DesktopLayoutProfileManager.IsFullscreenWindowMetrics(
+                WsPopup,
+                winLeft: 0, winTop: 0, winRight: 1920, winBottom: 1080,
+                monLeft: 0, monTop: 0, monRight: 1920, monBottom: 1080),
+            "无标题栏 WS_POPUP 铺满显示器仍必须准确拦截为全屏应用");
+    }
+
+    private static void C36_PreShakeShortPauseDoesNotDiluteFirstPeakSpeed()
+    {
+        // 场景 A：向右移到窗口上方(+60 DIP) -> 静止停顿 150ms(<= MaxGapMs=175ms) -> 反向 125Hz 连续晃动 4 段(每段 85 DIP, 90ms/段, 真实速度 ~944 DIP/s)
+        // 旧逻辑因 firstPeakMs 锚在停顿前的 extremeMs，会把 150ms 停顿计入分母，把速度稀释到 ~667 DIP/s < 760 导致漏触发；修复后必须稳定触发
+        var detectorA = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        long t = 1000;
+        for (int i = 0; i < 10; i++)
+        {
+            Assert(detectorA.RecordMove(t, 6, 0, isCurrentlyActive: false) == CursorShakeEvent.None, "晃前平移不应触发");
+            t += 8;
+        }
+        // 最后一帧在 t=1072；停顿 150ms 至 t=1222
+        long shakeStartA = (t - 8) + 150;
+        bool triggeredA = FeedContinuousSegmentedShake(detectorA, shakeStartA, segmentMs: 90, stepMs: 8, segmentLengths: [-85, 85, -85, 85]);
+        Assert(triggeredA,
+            $"晃前右移并短停 150ms 后反向 944 DIP/s 晃动必须触发（实际诊断: {detectorA.LastDiagnostics.FormatFailureReasons()}, 速度={detectorA.LastDiagnostics.SpeedPerSecond:F0}）");
+
+        // 场景 B：对称方向(左移 -60 DIP) + 手部停稳微颤(+2px) + 停顿 150ms -> 反向 125Hz 连续晃动，验证微颤后停顿也能重锚离峰时刻
+        var detectorB = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        t = 3000;
+        for (int i = 0; i < 10; i++)
+        {
+            Assert(detectorB.RecordMove(t, -6, 0, isCurrentlyActive: false) == CursorShakeEvent.None, "晃前左移不应触发");
+            t += 8;
+        }
+        // 停稳瞬间 2px 反向微颤（t=3080），随后静止 150ms 至 t=3230 再起晃
+        Assert(detectorB.RecordMove(t, 2, 0, isCurrentlyActive: false) == CursorShakeEvent.None, "停稳 2px 微颤不应触发");
+        long shakeStartB = t + 150;
+        bool triggeredB = FeedContinuousSegmentedShake(detectorB, shakeStartB, segmentMs: 90, stepMs: 8, segmentLengths: [85, -85, 85, -85]);
+        Assert(triggeredB,
+            $"晃前左移+2px停稳微颤+短停 150ms 后反向晃动必须触发（实际诊断: {detectorB.LastDiagnostics.FormatFailureReasons()}, 速度={detectorB.LastDiagnostics.SpeedPerSecond:F0}）");
+
+        // 场景 C：防误触护栏——晃前短停 150ms 后若执行真正的慢速往返（每段 75 DIP / 140ms ≈ 535 DIP/s < 760），必须仍被速度门控拦截
+        var detectorC = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        t = 6000;
+        for (int i = 0; i < 10; i++)
+        {
+            _ = detectorC.RecordMove(t, 6, 0, isCurrentlyActive: false);
+            t += 8;
+        }
+        long shakeStartC = (t - 8) + 150;
+        bool slowTriggered = FeedContinuousSegmentedShake(detectorC, shakeStartC, segmentMs: 140, stepMs: 8, segmentLengths: [-75, 75, -75, 75]);
+        Assert(!slowTriggered, "晃前短停后慢速往返 (~535 DIP/s) 绝不能误触发");
+        Assert((detectorC.LastDiagnostics.FailureFlags & CursorShakeFailureFlags.SpeedTooLow) != 0,
+            $"慢速往返诊断应明确标记速度不足，实际={detectorC.LastDiagnostics.FormatFailureReasons()}");
+    }
+
+    private static bool FeedContinuousSegmentedShake(
+        CursorShakeDetector detector,
+        long startMs,
+        int segmentMs,
+        int stepMs,
+        IReadOnlyList<int> segmentLengths)
+    {
+        bool triggered = false;
+        long t = startMs;
+        int stepsPerSeg = Math.Max(2, segmentMs / stepMs);
+        foreach (int totalDx in segmentLengths)
+        {
+            double emitted = 0.0;
+            for (int step = 1; step <= stepsPerSeg; step++)
+            {
+                double target = totalDx * (0.5 - 0.5 * Math.Cos(Math.PI * step / stepsPerSeg));
+                int dx = (int)Math.Round(target - emitted);
+                emitted += dx;
+                if (dx != 0 && detector.RecordMove(t, dx, 0, isCurrentlyActive: false) == CursorShakeEvent.Triggered)
+                {
+                    triggered = true;
+                }
+                t += stepMs;
+            }
+        }
+        return triggered;
+    }
+
+    private static void C37_NearMissDiagnosticsTracksPeakAndSuppressesMidShakeNoise()
+    {
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        var tracker = new CursorShakeNearMissTracker();
+        int maxGapMs = detector.Parameters.MaxGapMs;
+
+        // 1. 日常单向移动与仅 1 次折返（Reversals < 2）绝不进入准触发追踪，按键清样也返回 false（零噪音）
+        _ = detector.EvaluateMove(1000, 90, 0, isCurrentlyActive: false);
+        Assert(!tracker.ObserveNonTrigger(1000, detector.LastDiagnostics, maxGapMs, out _, out bool expired0) && !expired0,
+            "0 次折返单向移动不应触发准触发追踪");
+        _ = detector.EvaluateMove(1060, -90, 0, isCurrentlyActive: false);
+        Assert(detector.LastDiagnostics.Reversals == 1, $"1 次折返计数错误，实际={detector.LastDiagnostics.Reversals}");
+        Assert(!tracker.ObserveNonTrigger(1060, detector.LastDiagnostics, maxGapMs, out _, out bool expired1) && !expired1,
+            "1 次折返日常瞄准不应进入准触发追踪");
+        Assert(!tracker.TryConsumeOnButtonDiscard(detector.LastDiagnostics, out _),
+            "Reversals < 2 时按键清样不应输出诊断日志");
+
+        // 2. 3 次折返未触发（Normal 需 4 次）：精确记录最高峰值 Reversals=3 与原因 "折返不足"，延时满后一次性冲刷并清空
+        detector.Reset();
+        tracker.Clear();
+        long t = 2000;
+        foreach (int dx in new[] { 90, -90, 90, -90 })
+        {
+            var s = detector.EvaluateMove(t, dx, 0, isCurrentlyActive: false);
+            Assert(s.Event == CursorShakeEvent.None, "3 次折返在 Normal 档不应触发");
+            _ = tracker.ObserveNonTrigger(t, detector.LastDiagnostics, maxGapMs, out _, out bool exp);
+            Assert(!exp, "连续晃动中途不应提前过期冲刷");
+            t += 60;
+        }
+        long lastMoveMs = t - 60;
+        Assert(tracker.HasPending && tracker.PendingPeak.Reversals == 3,
+            $"应暂存最高折返峰值 3，实际 HasPending={tracker.HasPending}, Reversals={tracker.PendingPeak.Reversals}");
+        Assert(tracker.PendingPeak.FormatFailureReasons() == "折返不足",
+            $"未达标原因应为『折返不足』，实际={tracker.PendingPeak.FormatFailureReasons()}");
+        Assert(!tracker.TryFlushIfIdle(lastMoveMs + 100, flushDelayMs: 240, out _),
+            "未达冲刷延时前不得提前吐出准触发日志");
+        Assert(tracker.TryFlushIfIdle(lastMoveMs + 240, flushDelayMs: 240, out var flushedPeak),
+            "停晃满冲刷延时后应一次性吐出准触发峰值");
+        Assert(flushedPeak.Reversals == 3 && flushedPeak.AxisName == "X",
+            $"冲刷峰值字段错误: Axis={flushedPeak.AxisName}, Reversals={flushedPeak.Reversals}");
+        Assert(!tracker.TryFlushIfIdle(lastMoveMs + 500, flushDelayMs: 240, out _),
+            "冲刷后必须清空，绝不重复刷日志");
+
+        // 3. 完整 4 次折返成功触发时清除暂存峰值，确保不输出误导性“未触发”噪音
+        detector.Reset();
+        tracker.Clear();
+        t = 4000;
+        bool triggered = false;
+        foreach (int dx in new[] { 100, -100, 100, -100, 100 })
+        {
+            var s = detector.EvaluateMove(t, dx, 0, isCurrentlyActive: false);
+            if (s.Event == CursorShakeEvent.Triggered)
+            {
+                triggered = true;
+                tracker.Clear();
+                Assert(detector.LastDiagnostics.Passed && detector.LastDiagnostics.Reversals >= 4,
+                    "触发成功时 LastDiagnostics 应标记 Passed 且保留精确折返数");
+            }
+            else
+            {
+                _ = tracker.ObserveNonTrigger(t, detector.LastDiagnostics, maxGapMs, out _, out _);
+            }
+            t += 55;
+        }
+        Assert(triggered, "完整 5 段标准晃动应触发成功");
+        Assert(!tracker.HasPending && !tracker.TryFlushIfIdle(t + 500, flushDelayMs: 240, out _),
+            "触发成功后绝不能再残留或冲刷出未触发噪音日志");
+
+        // 4. 已消费折返(AlreadyConsumed)与冷却期(InCooldown)不得污染准触发追踪
+        _ = detector.EvaluateMove(t, 1, 0, isCurrentlyActive: false);
+        Assert((detector.LastDiagnostics.FailureFlags & CursorShakeFailureFlags.AlreadyConsumed) != 0,
+            "已消费折返后微移应标记 AlreadyConsumed");
+        Assert(!tracker.ObserveNonTrigger(t, detector.LastDiagnostics, maxGapMs, out _, out _),
+            "AlreadyConsumed 不得进入准触发追踪");
+
+        detector.NotifyShrinkCompleted(t + 50);
+        _ = detector.EvaluateMove(t + 80, 120, 0, isCurrentlyActive: false);
+        Assert((detector.LastDiagnostics.FailureFlags & CursorShakeFailureFlags.InCooldown) != 0,
+            "冷却期内评估应标记 InCooldown");
+        Assert(!tracker.ObserveNonTrigger(t + 80, detector.LastDiagnostics, maxGapMs, out _, out _),
+            "InCooldown 不得进入准触发追踪");
+
+        // 5. 晃动累计 >= 2 次折返时按键清样应精确吐出峰值并清空；若停顿超 MaxGapMs 再起新晃动应先吐出上一次失败峰值
+        detector.Reset();
+        tracker.Clear();
+        _ = detector.EvaluateMove(6000, 95, 0, isCurrentlyActive: false);
+        _ = tracker.ObserveNonTrigger(6000, detector.LastDiagnostics, maxGapMs, out _, out _);
+        _ = detector.EvaluateMove(6055, -95, 0, isCurrentlyActive: false);
+        _ = tracker.ObserveNonTrigger(6055, detector.LastDiagnostics, maxGapMs, out _, out _);
+        _ = detector.EvaluateMove(6110, 95, 0, isCurrentlyActive: false);
+        _ = tracker.ObserveNonTrigger(6110, detector.LastDiagnostics, maxGapMs, out _, out _);
+        Assert(tracker.TryConsumeOnButtonDiscard(detector.LastDiagnostics, out var btnPeak) && btnPeak.Reversals == 2,
+            $"按键清样应捕获 Reversals=2 的准触发峰值，实际={btnPeak.Reversals}");
+        Assert(!tracker.HasPending, "按键清样消费后应立即清空缓存");
+
+        detector.Reset();
+        _ = detector.EvaluateMove(7000, 95, 0, isCurrentlyActive: false);
+        _ = detector.EvaluateMove(7055, -95, 0, isCurrentlyActive: false);
+        _ = detector.EvaluateMove(7110, 95, 0, isCurrentlyActive: false);
+        _ = tracker.ObserveNonTrigger(7110, detector.LastDiagnostics, maxGapMs, out _, out _);
+        // 间隔 200ms (> MaxGapMs=175ms) 启动新一轮移动 -> 应先吐出上一轮失败峰值
+        _ = detector.EvaluateMove(7310, 50, 0, isCurrentlyActive: false);
+        _ = tracker.ObserveNonTrigger(7310, detector.LastDiagnostics, maxGapMs, out var expiredAttempt, out bool hasExpired);
+        Assert(hasExpired && expiredAttempt.Reversals == 2,
+            $"跨 MaxGapMs 启动新一轮晃动前应先吐出上一轮未触发峰值，实际 hasExpired={hasExpired}, Reversals={expiredAttempt.Reversals}");
+    }
+
+    private static void C38_HighEnergyTwoRoundTripShakeTriggersNormalWithoutFalseOfficeTriggers()
+    {
+        // 场景 A：复现真实日志 09:52:40.127——“左右快晃两下”（4 段 = 3 次折返，每段 ±350 DIP，约 320ms 完成，振荡 1400 DIP，速度 > 3500 DIP/s）
+        // 在 Normal 档必须首晃即触发，不再被 3/4 折返一刀切误拒
+        var normalFast = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool fastTriggered = FeedContinuousSegmentedShake(
+            normalFast,
+            startMs: 1000,
+            segmentMs: 80,
+            stepMs: 8,
+            segmentLengths: [350, -350, 350, -350]);
+        Assert(fastTriggered,
+            $"Normal 档高能量 2 来回快晃（3 折返、振荡>=600、速度>=1672）必须首晃即触发，实际={normalFast.LastDiagnostics.FormatFailureReasons()}");
+
+        // 场景 B：真实日常办公 3 折返上限（振荡 ~420 DIP，速度 ~850 DIP/s）-> Normal 档仍严格拦截，绝不误触
+        var normalOffice = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool officeTriggered = FeedContinuousSegmentedShake(
+            normalOffice,
+            startMs: 2000,
+            segmentMs: 120,
+            stepMs: 8,
+            segmentLengths: [105, -105, 105, -105]);
+        Assert(!officeTriggered, "Normal 档日常办公级别 3 折返（~420 DIP / ~875 DIP/s）绝不能误触发");
+
+        // 场景 C：硬底线——任意速度的 2 次折返（仅 1 个来回，3 段 × 400 DIP）在三档均绝不误触
+        foreach (var sens in new[] { CursorShakeSensitivity.High, CursorShakeSensitivity.Normal, CursorShakeSensitivity.Low })
+        {
+            var d = new CursorShakeDetector(sens);
+            bool twoRevHit = FeedContinuousSegmentedShake(d, startMs: 3000, segmentMs: 50, stepMs: 8, segmentLengths: [400, -400, 400]);
+            Assert(!twoRevHit, $"[{sens}] 仅 2 次折返无论多快都绝不能误触发");
+        }
+
+        // 场景 D：单向大甩 + 小幅回摆 3 折返（不对称）-> Normal 档绝不误触
+        var normalAsym = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        bool asymTriggered = FeedContinuousSegmentedShake(
+            normalAsym,
+            startMs: 4000,
+            segmentMs: 60,
+            stepMs: 8,
+            segmentLengths: [900, -100, 100, -100]);
+        Assert(!asymTriggered, "单向大甩配小幅 3 折返回摆绝不能走高能量直通误触");
+
+        // 场景 E：低噪音准触发过滤——慢速日常 2 折返（osc~140, speed~320）不进准触发追踪，避免刷屏 app.log
+        var noiseDetector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        var tracker = new CursorShakeNearMissTracker();
+        _ = FeedContinuousSegmentedShake(noiseDetector, startMs: 5000, segmentMs: 140, stepMs: 8, segmentLengths: [70, -70, 70]);
+        Assert(noiseDetector.LastDiagnostics.Reversals == 2, $"前置条件应为 2 折返，实际={noiseDetector.LastDiagnostics.Reversals}");
+        Assert(!tracker.ObserveNonTrigger(5420, noiseDetector.LastDiagnostics, noiseDetector.Parameters.MaxGapMs, out _, out _),
+            "低速小幅日常 2 折返应被准触发噪音过滤器忽略");
+    }
+
+    private static void C39_ConsecutiveShakesAcrossNormalShrinkNeverAlternateFail()
+    {
+        // 复现真实用户 09:22:43~09:22:55 “第1次失败、第2次成功、第3次失败、第4次成功” 奇偶交替场景：
+        // 模拟协调器完整状态机：触发 -> Holding(300ms) -> 进入 Shrinking 清旧样 -> 缩回尾段/刚缩回即开始下一次同等 5 段晃动
+        var detector = new CursorShakeDetector(CursorShakeSensitivity.Normal);
+        var animator = new CursorMagnifierAnimator { TargetScale = 5.0 };
+
+        long nowMs = 1000;
+        int successCount = 0;
+
+        for (int round = 0; round < 4; round++)
+        {
+            bool roundTriggered = false;
+            int[] strokes = [110, -110, 110, -110, 110];
+            foreach (int totalDx in strokes)
+            {
+                double emitted = 0.0;
+                const int steps = 8; // 8 * 8ms = 64ms/段
+                for (int step = 1; step <= steps; step++)
+                {
+                    // 按新协调器逻辑推进动画：仅在进入 Shrinking 时清旧样，正常缩回结束(JustHidden)不清空新起样本也不叠加 180ms 冷却
+                    if (animator.IsVisible)
+                    {
+                        bool wasAcceptingKeepAlive = animator.IsAcceptingKeepAlive;
+                        var frame = animator.Update(nowMs);
+                        if ((frame.JustHidden || frame.Phase == CursorMagnifierPhase.Hidden) && wasAcceptingKeepAlive)
+                        {
+                            detector.DiscardSamples();
+                        }
+                        else if (wasAcceptingKeepAlive && frame.Phase == CursorMagnifierPhase.Shrinking)
+                        {
+                            detector.DiscardSamples();
+                        }
+                    }
+
+                    double target = totalDx * (0.5 - 0.5 * Math.Cos(Math.PI * step / steps));
+                    int dx = (int)Math.Round(target - emitted);
+                    emitted += dx;
+                    if (dx != 0)
+                    {
+                        var sample = detector.EvaluateMove(nowMs, dx, 0, animator.IsAcceptingKeepAlive);
+                        if (sample.Event == CursorShakeEvent.Triggered)
+                        {
+                            animator.TriggerShake(nowMs, sample.Intensity);
+                            roundTriggered = true;
+                        }
+                        else if (sample.Event == CursorShakeEvent.KeepAlive)
+                        {
+                            animator.ExtendHold(nowMs, sample.Intensity);
+                        }
+                    }
+                    nowMs += 8;
+                }
+            }
+
+            Assert(roundTriggered, $"第 {round + 1} 轮同等幅度晃动必须稳定触发，绝不能出现奇偶交替漏触发");
+            successCount++;
+
+            // 模拟推进到正常缩回尾段（round=0 停在缩回完成前 64ms 立即开晃，round=1/2 停在刚缩回后 24ms/48ms 立即开晃）
+            long holdEnd = animator.HoldUntilMs;
+            long targetNextStart = round switch
+            {
+                0 => holdEnd + CursorMagnifierAnimator.NormalShrinkDurationMs - 64, // 缩回尾段起手，跨 JustHidden
+                1 => holdEnd + CursorMagnifierAnimator.NormalShrinkDurationMs + 24, // 刚缩回 24ms 立即再晃（旧 180ms 冷却必吞首段）
+                _ => holdEnd + CursorMagnifierAnimator.NormalShrinkDurationMs + 48
+            };
+
+            while (nowMs < targetNextStart)
+            {
+                if (animator.IsVisible)
+                {
+                    bool wasAcceptingKeepAlive = animator.IsAcceptingKeepAlive;
+                    var frame = animator.Update(nowMs);
+                    if ((frame.JustHidden || frame.Phase == CursorMagnifierPhase.Hidden) && wasAcceptingKeepAlive)
+                    {
+                        detector.DiscardSamples();
+                    }
+                    else if (wasAcceptingKeepAlive && frame.Phase == CursorMagnifierPhase.Shrinking)
+                    {
+                        detector.DiscardSamples();
+                    }
+                }
+                nowMs += 8;
+            }
+        }
+
+        Assert(successCount == 4, $"连续 4 轮同等晃动必须 4/4 全部触发，实际={successCount}");
     }
 }
 #endif
